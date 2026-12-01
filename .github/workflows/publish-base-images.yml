@@ -654,7 +654,8 @@ jobs:
           outputs: type=image,name=${{ env.REGISTRY }}/${{ github.repository }}/${{ steps.context.outputs.image-name }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Install cosign
-        if: github.event_name == 'push' && github.ref_type == 'tag' && steps.image_exists.outputs.image_exists != 'true'
+        # Also runs on PRs so a cosign or installer bump is exercised before merge.
+        if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'tag')) && steps.image_exists.outputs.image_exists != 'true'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           # Pin the cosign BINARY, not just the action. Left unset, the installer
@@ -665,6 +666,40 @@ jobs:
           # "no signatures found" against them.
           # renovate: datasource=github-releases depName=sigstore/cosign
           cosign-release: v3.1.5
+
+      # PR-only smoke test of the pinned cosign. Real signing is keyless and
+      # tag-only, so without this a broken cosign bump first fails while
+      # publishing every image after merge. Ephemeral key, no secrets, no
+      # id-token. The signing config lists no CA, Rekor or TSA services (the
+      # cosign v3 way to sign with a key and no transparency log), so verify
+      # must skip the tlog and prints cosign's expected "insecure" warning.
+      # A tampered copy must fail verification, so the check is not a no-op.
+      - name: Smoke-test pinned cosign (sign and verify a blob)
+        if: github.event_name == 'pull_request'
+        env:
+          IMAGE_NAME: ${{ steps.context.outputs.image-name }}
+        run: |
+          set -euo pipefail
+          cosign version
+          COSIGN_PASSWORD="$(openssl rand -hex 16)"
+          export COSIGN_PASSWORD
+          key="${RUNNER_TEMP}/cosign-smoke"
+          blob="${RUNNER_TEMP}/cosign-smoke.txt"
+          config="${RUNNER_TEMP}/cosign-smoke-signing-config.json"
+          printf '%s %s\n' "${IMAGE_NAME}" "${GITHUB_SHA}" > "${blob}"
+          printf '%s\n' '{"mediaType":"application/vnd.dev.sigstore.signingconfig.v0.2+json","caUrls":[],"oidcUrls":[],"rekorTlogUrls":[],"rekorTlogConfig":{"selector":"ANY"},"tsaUrls":[],"tsaConfig":{"selector":"ANY"}}' > "${config}"
+          cosign generate-key-pair --output-key-prefix "${key}"
+          cosign sign-blob --yes --key "${key}.key" --signing-config "${config}" \
+            --bundle "${blob}.bundle" "${blob}"
+          cosign verify-blob --key "${key}.pub" --insecure-ignore-tlog=true \
+            --bundle "${blob}.bundle" "${blob}"
+          printf 'tampered\n' >> "${blob}"
+          if cosign verify-blob --key "${key}.pub" --insecure-ignore-tlog=true \
+            --bundle "${blob}.bundle" "${blob}" 2>/dev/null; then
+            echo "::error::cosign verified a tampered blob"
+            exit 1
+          fi
+          echo "OK: pinned cosign signs, verifies, and rejects a tampered blob"
 
       - name: Sign container image with cosign
         if: github.event_name == 'push' && github.ref_type == 'tag' && steps.image_exists.outputs.image_exists != 'true'
