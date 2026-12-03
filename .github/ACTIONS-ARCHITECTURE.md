@@ -96,13 +96,22 @@ FLOW 2: BUILD & PUBLISH (on release tag push)
   |  |  |  | push: true + provenance + SBOM      |           |              |
   |  |  |  +------------------------------------+            |              |
   |  |  |                                                    |              |
-  |  |  |  +--- SIGN & ATTEST ------------------+            |              |
-  |  |  +--| cosign sign (keyless/Sigstore)      |           |              |
-  |  |  +--| actions/attest-build-provenance     |           |              |
-  |  |  |  +------------------------------------+            |              |
-  |  |  |                                                    |              |
+  |  |  +- Install cosign + smoke test (PRs only)            |              |
   |  |  +- Extract language versions                         |              |
   |  |  +- Upload versions artifact                          |              |
+  |  |  +- Record handoff + cosign pin check                 |              |
+  |  |  +- Rehearse handoff reader (PRs only)                |              |
+  |  |  +- Upload signing handoff (tags only)                |              |
+  |  +----------------------------+-------------------------+              |
+  |                               |                                        |
+  |                               v                                        |
+  |  +------------------------------------------------------+              |
+  |  | sign_and_attest [tags only; matrix: amd64, arm64]     |              |
+  |  |  (only job with id-token / attestations: write)       |              |
+  |  |  +- Download + validate signing handoff (script)      |              |
+  |  |  +- cosign sign (keyless/Sigstore) + verify           |              |
+  |  |  +- actions/attest-build-provenance                   |              |
+  |  |  +- Apply consumer tags (after signing)               |              |
   |  +----------------------------+-------------------------+              |
   |                               |                                        |
   |                               v                                        |
