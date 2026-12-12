@@ -117,15 +117,23 @@ Images are considered hardened when they do not contain **fixed** CVE vulnerabil
 
 ### Current published exceptions
 
-**None.** Every published image currently scans clean with no suppressions at
-all - see [`.trivyignore.yaml`](.trivyignore.yaml), which holds the policy and
-no entries.
+**The nodejs-24 package only (today that is the nodejs-24-base image), until
+2026-12-19 00:00 UTC.** Fifteen nodejs-24 CVEs
+(4 HIGH, 11 MEDIUM) are suppressed for the `nodejs-24` package only. Wolfi's
+security data marks them fixed in nodejs-24 24.24.0-r0, but that package has
+not been published to any feed yet (newest is 24.22.3-r2, checked 2026-12-12),
+so the image cannot pass the publish gate without them. See
+[`.trivyignore.yaml`](.trivyignore.yaml) for the ids, the evidence and the
+scope. The entries expire on their own and are removed as soon as 24.24.0 is
+published and a fresh build scans clean without them. No other package has an
+exception; any image that installs the Wolfi nodejs-24 package is covered, and
+today only nodejs-24-base does.
 
 An exception is recorded there only when a fix genuinely does not exist, never
 to defer work on a CVE that could be fixed, and every entry carries an expiry so
 the build gate fails closed unless it is deliberately renewed.
 
-For the record, one exception ran from 2026-09-14 to 2026-09-26:
+For the record, one earlier exception ran from 2026-09-14 to 2026-09-26:
 [CVE-2026-85091](https://avd.aquasec.com/nvd/cve-2026-85091) in zlib, where
 Wolfi's security metadata named a fixed version that had never been published.
 Chainguard resolved it by packaging an RC with the fix applied
