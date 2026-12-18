@@ -392,7 +392,7 @@ jobs:
               echo "::error::published ${ref} still has fixable MEDIUM+ findings"
               cat "$log"
               stale=$((stale + 1))
-              ./scripts/publish-failure-issue.sh open "$base_name" "$RUN_URL" || true
+              FINDINGS_FILE="$log" ./scripts/publish-failure-issue.sh open "$base_name" "$RUN_URL" || true
               break
             done
           done < <(find . -maxdepth 1 -name 'Dockerfile.*' ! -name 'deprecated.Dockerfile.*')
