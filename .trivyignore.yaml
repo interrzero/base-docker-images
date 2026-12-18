@@ -35,25 +35,29 @@
 # Renewal, 2026-12-18 (UTC): the fix was still unpublished on the eve of the
 # first expiry (2026-12-19), so every entry was renewed once, by 7 days, to
 # 2026-12-26.
-# Re-checked 2026-12-18 at 02:20 UTC:
+# Re-checked 2026-12-18, 02:14-02:28 UTC:
 #
-#   published nodejs-24-base images,
-#   aarch64 + x86_64:
+#   local copies of the published
+#   nodejs-24-base images, aarch64 + x86_64,
+#   against the live apk index (-U):
 #   apk add -U --simulate --upgrade
-#   'nodejs-24>=24.24.0'                      -> unable to select packages; the
-#                                                only nodejs-24 that
-#                                                apk.cgr.dev/chainguard offers
-#                                                is 24.22.3-r2
+#   'nodejs-24>=24.24.0'                      -> unable to select packages; no
+#                                                nodejs-24 >= 24.24.0 resolves
+#                                                from apk.cgr.dev/chainguard,
+#                                                the solver's candidate is
+#                                                24.22.3-r2
 #   APKINDEX of packages.wolfi.dev/os,
 #   aarch64 + x86_64                          -> newest nodejs-24 is still
 #                                                24.22.3-r2
-#   trivy 0.76.2 on both published images
-#   (pulled from the registry), with a copy
-#   of this file whose entries have expired   -> exactly these 15 ids, all in
+#   trivy 0.77.0 (the version the publish
+#   gate pins) and 0.76.2 on both published
+#   images (pulled from the registry), with
+#   a copy of this file whose entries have
+#   expired                                   -> exactly these 15 ids, all in
 #                                                nodejs-24 24.22.3-r2, fixed in
-#                                                24.24.0-r0, nothing else at
-#                                                MEDIUM or above; with this
-#                                                file: none
+#                                                24.24.0-r0, nothing else
+#                                                fixable at MEDIUM or above;
+#                                                with this file: none
 #
 # Scope, kept as narrow as the evidence allows:
 #   - each entry names one CVE id AND the purl pkg:apk/wolfi/nodejs-24, so the

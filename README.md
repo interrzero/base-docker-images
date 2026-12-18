@@ -123,8 +123,9 @@ Images are considered hardened when they do not contain **fixed** CVE vulnerabil
 security data marks them fixed in nodejs-24 24.24.0-r0, but that package has
 not been published to any feed yet (newest is 24.22.3-r2, checked 2026-12-12
 and again 2026-12-18), so the image cannot pass the publish gate without them.
-The fix was still unpublished on the eve of the first expiry, 2026-12-19, so
-the entries were renewed once, by 7 days, on 2026-12-18. See
+The fix was still unpublished on the eve of the first expiry (2026-12-19
+00:00 UTC), so the entries were renewed once, by 7 days, on 2026-12-18 (UTC).
+See
 [`.trivyignore.yaml`](.trivyignore.yaml) for the ids, the evidence and the
 scope. The entries expire on their own and are removed as soon as 24.24.0 is
 published and a fresh build scans clean without them. No other package has an
