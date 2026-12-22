@@ -142,7 +142,7 @@
 # ---------------------------------------------------------------------------
 # Wolfi's Alpine base is retained from the previous revision of this file for
 # the libc-compatibility reason given in section 4 above.
-FROM ghcr.io/wolfi-dev/alpine-base:latest@sha256:c850d23fc5a84226263d7e517572475ef6d00884a22375a5e91ab8f4842976cb AS fips-builder
+FROM ghcr.io/wolfi-dev/alpine-base:latest@sha256:2881172720b9859937d7722cabf4a342ce71553353bad79e53765716b496a68e AS fips-builder
 
 USER root
 
@@ -174,7 +174,7 @@ RUN /usr/local/bin/build-fips-module.sh "${OPENSSL_FIPS_VERSION}" "${OPENSSL_FIP
 # ---------------------------------------------------------------------------
 # Stage 2: runtime - validated Module on current, patched libcrypto/libssl
 # ---------------------------------------------------------------------------
-FROM ghcr.io/wolfi-dev/alpine-base:latest@sha256:c850d23fc5a84226263d7e517572475ef6d00884a22375a5e91ab8f4842976cb
+FROM ghcr.io/wolfi-dev/alpine-base:latest@sha256:2881172720b9859937d7722cabf4a342ce71553353bad79e53765716b496a68e
 
 USER root
 
