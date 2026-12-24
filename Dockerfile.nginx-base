@@ -1,5 +1,5 @@
 # Using the custom NGINX image from chainguard
-FROM cgr.dev/chainguard/nginx:latest-dev@sha256:39e6fd47ac45cd3cedc593e88f7156d98540f0e3e893ca6b5bf0e5431fd32cdd AS builder
+FROM cgr.dev/chainguard/nginx:latest-dev@sha256:7cf40cf269df4e9368fa683b2d3a428d6fda4c456274100d25887c1d2b57a8d6 AS builder
 
 # Switching to root user for package installation
 USER root
