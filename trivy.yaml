@@ -1,6 +1,7 @@
 ---
 ### Global config
-# https://aquasecurity.github.io/trivy/v0.33/docs/references/customization/config-file/
+# Config file reference (CI pins Trivy v0.77.0):
+# https://trivy.dev/latest/docs/references/configuration/config-file/
 
 # Same as '--quiet'
 # Default is false
@@ -16,8 +17,11 @@ debug: false
 insecure: false
 
 # Same as '--timeout'
-# Default is '5m'
-timeout: 2m
+# Default is '5m'. CI loads this file too (trivy reads ./trivy.yaml by
+# default and no workflow passes --timeout or --config), so this value
+# applies to CI scans as well. 5m matches Trivy's own default and gives
+# headroom for the larger images.
+timeout: 5m
 
 # Same as '--cache-dir'
 # Default is your system cache dir
@@ -47,7 +51,11 @@ list-all-pkgs: false
 
 # Same as '--ignorefile'
 # Default is '.trivyignore'
-ignorefile: .trivyignore
+# CI passes --ignorefile .trivyignore.yaml (entries with purls and expiries),
+# so local runs use the same file. The empty .trivyignore at the repo root is
+# kept as the plain-format placeholder Trivy looks for by default; put
+# exceptions in .trivyignore.yaml, not there.
+ignorefile: .trivyignore.yaml
 
 # Same as '--ignore-policy'
 # Default is empty
@@ -55,6 +63,7 @@ ignore-policy:
 
 # Same as '--exit-code'
 # Default is 0
+# 0 is for local ad-hoc runs; CI gates with exit-code 1.
 exit-code: 0
 
 # Same as '--output'
@@ -70,7 +79,8 @@ severity:
 
 scan:
   skip-dirs:
-    - "/usr/src/**" # source code certs can be ignored - they are deleted during the build process
+    # Source code certs can be ignored: they are deleted during the build.
+    - "/usr/src/**"
     - "/etc/nginx/ssl/**" # SSL certs are needed for the image to work
   skip-files:
 

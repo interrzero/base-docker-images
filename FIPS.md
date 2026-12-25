@@ -1,8 +1,9 @@
 # FIPS Base Images
 
-This repository publishes two FIPS images. Both load a CMVP-validated OpenSSL
-FIPS Provider in approved mode; they differ in which validation they are built
-against.
+This repository publishes one current FIPS image, `fips-140-3`. The older
+`fips-base` is retired (see below); its published tags remain pullable. Both
+load a CMVP-validated OpenSSL FIPS Provider in approved mode; they differ in
+which validation they are built against.
 
 | | `fips-140-3` | `fips-base` |
 |---|---|---|
@@ -11,26 +12,28 @@ against.
 | Module version | 3.1.2 | 3.0.9 |
 | Certificate sunset | 2030-03-10 | **2026-09-21** |
 | Base distribution | Wolfi (glibc) | Wolfi Alpine (musl) |
-| Status | **Current** | **Deprecated** |
+| Status | **Current** | **Retired (December 2026)** |
 
 **New workloads should use `fips-140-3`.**
 
-## Deprecation of `fips-base`
+## Retirement of `fips-base`
 
-The FIPS 140-2 certificates behind `fips-base` both reach their sunset date on
-**2026-09-21**, after which they move to the CMVP Historical list. CMVP's
+The FIPS 140-2 certificates behind `fips-base` both reached their sunset date on
+**2026-09-21** and moved to the CMVP Historical list. CMVP's
 position on Historical modules is that federal agencies "should not include
 these in new systems but can be procured for legacy systems", with continued
 use subject to the agency's own risk determination.
 
 Accordingly:
 
-- `fips-base` continues to build and publish until 2026-09-21.
-- On that date `Dockerfile.fips-base` is renamed to
-  `deprecated.Dockerfile.fips-base`, which removes it from release tagging,
-  the daily rebuild and the manual build trigger.
-- Tags published before then remain pullable from GHCR indefinitely. They stop
-  receiving CVE patches once builds stop.
+- Images built after that date were not covered by an active FIPS 140-2
+  validation.
+- `fips-base` was retired in late December 2026 (last release v1.1.163) and
+  `Dockerfile.fips-base` renamed to
+  `deprecated.Dockerfile.fips-base`. No automated workflow (release tagging,
+  publishing, daily scan) builds it any more.
+- Previously published tags remain pullable from GHCR but receive no further
+  patches.
 
 The two images are deliberately kept close so that migration is mostly a
 change of image reference. See [Migrating](#migrating-from-fips-base-to-fips-140-3).
@@ -173,8 +176,8 @@ Enforcement is inherited by anything built on these images, not just the
 works and `hashlib.md5()` raises `UnsupportedDigestmodError`.
 
 The same assertions are encoded as container structure tests in
-`tests/container-structure/fips-140-3.yaml` and
-`tests/container-structure/fips-base.yaml`, and are additionally enforced at
+`tests/container-structure/fips-140-3.yaml` (the retired fips-base config was
+removed with its Dockerfile), and are additionally enforced at
 build time so a misconfiguration fails the build rather than shipping.
 
 Each image also records its provenance at `/tmp/versions.txt`:

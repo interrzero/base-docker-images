@@ -1,14 +1,15 @@
 ### FIPS 140-2 BASE IMAGE - OpenSSL FIPS Provider 3.0.9 ###
 #
 # +-------------------------------------------------------------------------+
-# | DEPRECATED - SCHEDULED FOR RETIREMENT ON 2026-09-21                      |
+# | RETIRED IN LATE DECEMBER 2026                                            |
 # |                                                                          |
 # | The CMVP certificates this image is built against (#4282 and #4811) are  |
-# | FIPS 140-2 validations and both reach their sunset date on 2026-09-21,   |
-# | after which they move to the CMVP Historical list. New builds of this    |
-# | image stop on that date and the Dockerfile is renamed to                 |
-# | deprecated.Dockerfile.fips-base. Previously published tags remain        |
-# | pullable from GHCR.                                                      |
+# | FIPS 140-2 validations. Both reached their sunset date on 2026-09-21 and |
+# | moved to the CMVP Historical list. Images built after that date were not |
+# | covered by an active FIPS 140-2 validation. The last release is          |
+# | v1.1.163; the Dockerfile is renamed to deprecated.Dockerfile.fips-base   |
+# | and is no longer built. Previously published tags stay pullable but      |
+# | receive no further patches.                                              |
 # |                                                                          |
 # | Migrate to Dockerfile.fips-140-3, which builds the FIPS 140-3 validated  |
 # | Module 3.1.2 under certificate #4985 (sunset 2030-03-10).                |

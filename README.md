@@ -15,7 +15,7 @@ This repository is a work in progress, but the produced images are considered st
 
 [![FIPS 140-3 Base](https://img.shields.io/github/v/tag/interrzero/base-docker-images?filter=release/fips-140-3/*&label=fips-140-3&style=for-the-badge&logo=lock&color=0B7285)](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-140-3)
 
-[![FIPS Base (deprecated)](https://img.shields.io/github/v/tag/interrzero/base-docker-images?filter=release/fips-base/*&label=fips-base%20%28deprecated%29&style=for-the-badge&logo=lock&color=red)](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-base)
+[![FIPS Base (retired)](https://img.shields.io/github/v/tag/interrzero/base-docker-images?filter=release/fips-base/*&label=fips-base%20%28retired%29&style=for-the-badge&logo=lock&color=red)](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-base)
 
 [![Go 1.25 Base](https://img.shields.io/github/v/tag/interrzero/base-docker-images?filter=release/go-1.25-base/*&label=go-1.25-base&style=for-the-badge&logo=go&color=00ADD8)](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fgo-1.25-base)
 
@@ -34,7 +34,7 @@ This repository is a work in progress, but the produced images are considered st
 ### Latest linux/amd64 Releases
 
 * [fips-140-3-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-140-3-linux-amd64)
-* [fips-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-base-linux-amd64) (deprecated, retires 2026-09-21)
+* [fips-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-base-linux-amd64) (retired December 2026, no longer patched)
 * [go-1.25-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fgo-1.25-base-linux-amd64)
 * [nginx-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnginx-base-linux-amd64)
 * [nodejs-24-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnodejs-24-base-linux-amd64)
@@ -46,7 +46,7 @@ This repository is a work in progress, but the produced images are considered st
 ### Latest linux/arm64 Releases
 
 * [fips-140-3-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-140-3-linux-arm64)
-* [fips-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-base-linux-arm64) (deprecated, retires 2026-09-21)
+* [fips-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-base-linux-arm64) (retired December 2026, no longer patched)
 * [go-1.25-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fgo-1.25-base-linux-arm64)
 * [nginx-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnginx-base-linux-arm64)
 * [nodejs-24-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnodejs-24-base-linux-arm64)
@@ -147,12 +147,12 @@ removed once scanners agreed.
 ## Current Language Versions
 
 * **Go**: 1.25.x (from chainguard/go:latest)
-* **Node.js**: 24.6.x with npm 11.5.x (from wolfi-base with nodejs/npm packages)
+* **Node.js**: 24.22.x with npm (from wolfi-base with nodejs/npm packages)
 * **Python**: 3.13.x and 3.14.x (from wolfi-base with python-3.13/python-3.14 packages), bundling **pip**, **Poetry** and **[uv](https://docs.astral.sh/uv/)** - uv is installed from the Wolfi `uv` package and is the fastest path for dependency resolution in downstream builds. Exact versions of all three are recorded in `/tmp/versions.txt` inside each image and published in that image's release notes.
 * **OpenJDK**: 17.x with Maven 3.9.8 (from wolfi-base with openjdk-17 package)
 * **Wolfi Base**: Latest minimal Linux distribution
 * **FIPS 140-3 Base**: CMVP-validated OpenSSL FIPS Provider 3.1.2, certificate #4985, approved mode enforced ([details](./FIPS.md))
-* **FIPS Base**: CMVP-validated OpenSSL FIPS Provider 3.0.9, certificates #4282/#4811 - **deprecated, certificates sunset 2026-09-21** ([migration](./FIPS.md#migrating-from-fips-base-to-fips-140-3))
+* **FIPS Base**: CMVP-validated OpenSSL FIPS Provider 3.0.9, certificates #4282/#4811 - **retired late December 2026, no longer built or patched; certificates sunset 2026-09-21** ([migration](./FIPS.md#migrating-from-fips-base-to-fips-140-3))
 * **Nginx**: 1.29.x with headers-more module (custom build)
 
 ### Recommended Version Pinning
@@ -187,8 +187,8 @@ While these images are public and can be pulled without authentication, anonymou
 
 ```shell
 export CR_PAT=YOUR_TOKEN
-$ echo $CR_PAT | docker login ghcr.io -u USERNAME --password-stdin
-> Login Succeeded
+echo $CR_PAT | docker login ghcr.io -u USERNAME --password-stdin
+# expected output: Login Succeeded
 ```
 
 ### Use Base Image in Your Project
@@ -209,20 +209,20 @@ The beta images are tested within limited scope and are generally stable but not
 
 #### FIPS-enabled base images
 
-Two FIPS images are published. Both load a CMVP-validated OpenSSL FIPS Provider and enforce approved mode, so non-approved algorithms such as MD5 fail rather than silently falling back.
+Two FIPS images have been published; only `fips-140-3` is still built. Both load a CMVP-validated OpenSSL FIPS Provider and enforce approved mode, so non-approved algorithms such as MD5 fail rather than silently falling back.
 
-| | [`fips-140-3`](./Dockerfile.fips-140-3) | [`fips-base`](./Dockerfile.fips-base) |
+| | [`fips-140-3`](./Dockerfile.fips-140-3) | [`fips-base`](./deprecated.Dockerfile.fips-base) |
 |---|---|---|
 | Standard | FIPS 140-3 | FIPS 140-2 |
 | CMVP certificate | [#4985](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4985) | [#4282](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4282) / [#4811](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4811) |
 | Module version | 3.1.2 | 3.0.9 |
 | Certificate sunset | 2030-03-10 | **2026-09-21** |
 | C library | glibc | musl |
-| Status | **Current** | **Deprecated** |
+| Status | **Current** | **Retired December 2026** |
 
 **Use `fips-140-3` for new workloads.**
 
-`fips-base` is deprecated because both FIPS 140-2 certificates behind it reach their sunset date on **2026-09-21** and then move to the CMVP Historical list. It continues to build until that date, after which the Dockerfile is renamed to `deprecated.Dockerfile.fips-base`; tags published before then stay pullable but stop receiving patches. See the [migration notes](./FIPS.md#migrating-from-fips-base-to-fips-140-3) - the libc change from musl to glibc is the part that needs attention.
+`fips-base` is retired: both FIPS 140-2 certificates behind it reached their sunset date on **2026-09-21** and moved to the CMVP Historical list. Images built after that date were not covered by an active FIPS 140-2 validation. `fips-base` was retired in late December 2026 (last release v1.1.163) and its Dockerfile renamed to [`deprecated.Dockerfile.fips-base`](./deprecated.Dockerfile.fips-base), so it is no longer built; previously published tags stay pullable but receive no further patches. See the [migration notes](./FIPS.md#migrating-from-fips-base-to-fips-140-3) - the libc change from musl to glibc is the part that needs attention.
 
 Neither image runs on an operational environment listed on its certificate, so both rely on user affirmation under CMVP Management Manual 7.9.2. They must not be described as "FIPS validated on Wolfi". [FIPS.md](./FIPS.md) sets out exactly what may and may not be claimed, how to verify approved mode yourself, and why only the FIPS provider is compiled from validated source.
 
@@ -267,11 +267,11 @@ Running on lower ports as user `root` and worker processes running as user `ngin
      12 root      0:00 /bin/sh
      18 root      0:00 ps aux
 
-Please see the <a href="examples/">examples</a> directory for an example nginx workload <A href="examples/default.conf">configuration</a> file and the corresponding <a href="examples/Dockerfile.example.nginx">Dockerfile</a>.
+Please see the [examples](examples/) directory for an example nginx workload [configuration](examples/default.conf) file and the corresponding [Dockerfile](examples/Dockerfile.example.nginx).
 
 ### Go Application Development
 
-For Go applications, see the <a href="examples/">examples</a> directory for a simple Go hello world example and the corresponding <a href="examples/Dockerfile.example.go">Dockerfile</a> that.
+For Go applications, see the [examples](examples/) directory for a simple Go hello world example and the corresponding [Dockerfile](examples/Dockerfile.example.go).
 
 ## Contributing
 
