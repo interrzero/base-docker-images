@@ -154,8 +154,10 @@ jobs:
           if [ "$EVENT_NAME" == "pull_request" ]; then
             # All changed paths, deletions included: a deleted file that an
             # image still COPYs must still map to that image below, so its
-            # build fails on the PR instead of after merge.
-            changed_files=$(git diff --name-only "$PR_BASE_SHA" "$HEAD_SHA")
+            # build fails on the PR instead of after merge. --no-renames lists
+            # a renamed file's old path too (rename detection would show only
+            # the new one), matching what create-release-tag sees after merge.
+            changed_files=$(git diff --name-only --no-renames "$PR_BASE_SHA" "$HEAD_SHA")
             # Only the first changed Dockerfile builds: this job emits a single
             # tag/image-base-name that every downstream job consumes. Deleted
             # Dockerfiles (--diff-filter=d) are skipped: they cannot be built.

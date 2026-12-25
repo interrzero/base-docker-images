@@ -4,13 +4,14 @@
 # built from unmodified OpenSSL 3.1.2 source, loaded on top of the distribution
 # libcrypto/libssl that Wolfi keeps patched.
 #
-# It is the successor to Dockerfile.fips-base, which targets the FIPS 140-2
-# certificates (#4282 / #4811, OpenSSL 3.0.8/3.0.9). Both of those reach their
-# sunset date on 2026-09-21 and then move to the CMVP Historical list, so
-# fips-base is deprecated: it keeps building until that date and is then
-# retired. Both images now share scripts/build-fips-module.sh and differ only
-# in the Module version they are certified for, the base distribution, and the
-# fipsinstall form each Security Policy prescribes.
+# It is the successor to the retired fips-base image
+# (deprecated.Dockerfile.fips-base), which targets the FIPS 140-2 certificates
+# (#4282 / #4811, OpenSSL 3.0.8/3.0.9). Both of those had a sunset date of
+# 2026-09-21, after which they move to the CMVP Historical list, so fips-base
+# was retired and no automated workflow builds it. The two images shared
+# scripts/build-fips-module.sh and differed only in the Module version they
+# are certified for, the base distribution, and the fipsinstall form each
+# Security Policy prescribes.
 #
 # ---------------------------------------------------------------------------
 # 1. THE VALIDATION THIS IMAGE TARGETS
@@ -66,7 +67,7 @@
 #      Do NOT add Configure options. Appending hardening-looking flags such as
 #      "no-ssl3 no-legacy no-comp no-err" changes the compilation method away
 #      from the one the Security Policy prescribes and forfeits the footnote 5
-#      exception. An earlier revision of Dockerfile.fips-base appended exactly
+#      exception. An earlier revision of the retired fips-base Dockerfile appended exactly
 #      those flags, which is one of the defects that prompted this file.
 #
 # Security Policy Section 11.1(a) also sanctions the split build used below:
@@ -102,7 +103,7 @@
 # as the tested Ubuntu 22.04.1 and Debian 11.5 environments. Management Manual
 # footnote 4 gives "OSs of the same 'family'" as an example of compatibility.
 # This is why the runtime stage below is Wolfi (glibc) and NOT the musl-based
-# alpine-base used by Dockerfile.fips-base: a Debian/Ubuntu to glibc-Linux
+# alpine-base used by the retired fips-base image: a Debian/Ubuntu to glibc-Linux
 # porting claim is materially stronger than a Debian/Ubuntu to musl one.
 # Both amd64 and arm64 have a tested-processor analogue in Table 3 (Intel i7
 # and Apple M1 respectively).
@@ -133,11 +134,11 @@
 # That is exactly what this image does. The validated Module is 3.1.2; the
 # libcrypto/libssl it runs against are the current Wolfi packages, upgraded at
 # build time and re-scannable by Trivy on every rebuild. The alternative that
-# Dockerfile.fips-base used to follow - shipping the entire OpenSSL tree from
+# the retired fips-base image used to follow - shipping the whole OpenSSL tree from
 # the validated source version - drags every out-of-boundary CVE of that old
 # release into the image, where package scanners cannot even see it because a
-# source build leaves no apk metadata behind. fips-base has since been rebuilt
-# on this same module-only pattern for that reason.
+# source build leaves no apk metadata behind. fips-base was later rebuilt on
+# this same module-only pattern for that reason, before it was retired.
 #
 # ---------------------------------------------------------------------------
 # 5. DELIBERATE LINTER DEVIATIONS
@@ -184,9 +185,10 @@ ARG OPENSSL_FIPS_VERSION=3.1.2
 ARG OPENSSL_FIPS_SHA256=a0ce69b8b97ea6a35b96875235aa453b966ba3cba8af2de23657d8b6767d6539
 
 # The download, SHA-256 verification and the Security Policy build method all
-# live in scripts/build-fips-module.sh, shared with Dockerfile.fips-base so
-# that a correction to the compile method cannot land in one image and be
-# missed in the other. Read that script's header before changing the build.
+# live in scripts/build-fips-module.sh, which was shared with the retired
+# fips-base build so that a correction to the compile method could not land in
+# one image and be missed in the other. Read that script's header before
+# changing the build.
 COPY scripts/build-fips-module.sh /usr/local/bin/build-fips-module.sh
 RUN /usr/local/bin/build-fips-module.sh "${OPENSSL_FIPS_VERSION}" "${OPENSSL_FIPS_SHA256}" /staging
 

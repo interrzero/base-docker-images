@@ -41,7 +41,7 @@ This directory contains simple example Dockerfiles and configurations that demon
 
 > **Compliance note:** read [FIPS.md](../FIPS.md) before making any claim about an image built this way. It is built from CMVP-validated source per the Security Policy and is *user-affirmed* for this operating environment. It is **not** "FIPS 140-3 validated on Wolfi" - no such validation entry exists.
 >
-> The older `fips-base` image (FIPS 140-2, certificates #4282/#4811) is **retired**: its certificates sunset on **2026-09-21** and moved to the CMVP Historical list; it was retired in late December 2026 and is no longer built or patched. Images built after that date were not covered by an active FIPS 140-2 validation. See the [migration notes](../FIPS.md#migrating-from-fips-base-to-fips-140-3) - the change from musl to glibc is the part that needs attention.
+> The older `fips-base` image (FIPS 140-2, certificates #4282/#4811) is **retired**: its certificates sunset on **2026-09-21** and moved to the CMVP Historical list; it was retired in late December 2026 and is no longer built or patched. Images built after 2026-09-21 were not covered by an active FIPS 140-2 validation. See the [migration notes](../FIPS.md#migrating-from-fips-base-to-fips-140-3) - the change from musl to glibc is the part that needs attention.
 
 ### Supporting Files
 

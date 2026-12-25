@@ -16,9 +16,10 @@ env:
   # No rebuild cooldown: an image is re-tagged on the first run whose scan
   # selects it (vulnerabilities found and a newer base image available, or
   # unreleased Dockerfile changes). A rebuild builds the same commit, so the
-  # base image stays at its pinned digest: fixes delivered as package
-  # upgrades ship within one scan cycle, while fixes that need a newer base
-  # image arrive with the Renovate digest update.
+  # base image stays at its pinned digest: in images whose build upgrades
+  # packages, a fix published as a package upgrade ships within one scan
+  # cycle; a fix that needs a newer base image (for example nginx-base, whose
+  # final stage installs no packages) arrives with the Renovate digest update.
 
 # Least privilege by default: the workflow grants nothing, and the single job
 # below widens only what it needs. Without this the run inherits the
@@ -288,6 +289,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
+          # Best effort per image: a failure for one image must not stop the
+          # others, so every image that can be rebuilt (and made CVE-free) is.
+          # Failures are collected and fail the job in its last step, after the
+          # published-image verification below has run.
+          failed_rebuilds=""
           for base_name in $unique_needs_rebuild; do
             echo "Creating rebuild tag for $base_name..."
 
@@ -296,6 +302,7 @@ jobs:
 
             if [ -z "$latest_release_tag" ]; then
               echo "::error::Could not find any release tag matching 'release/${base_name}/v*' to base the rebuild on. Skipping rebuild trigger for $base_name."
+              failed_rebuilds="${failed_rebuilds} ${base_name}"
               continue
             fi
             echo "Latest release tag found: $latest_release_tag"
@@ -304,6 +311,7 @@ jobs:
             version_part="${latest_release_tag#"release/${base_name}/"}"
             if [ -z "$version_part" ]; then
               echo "::error::Could not extract version part from tag '$latest_release_tag'. Skipping rebuild for $base_name."
+              failed_rebuilds="${failed_rebuilds} ${base_name}"
               continue
             fi
 
@@ -316,10 +324,15 @@ jobs:
             git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
             # Annotated, so the tag records when each rebuild happened (its
             # tagger date); a lightweight tag only carries the commit's time.
-            git tag -a "$new_tag" -m "Automated rebuild of $base_name from $latest_release_tag"
-            git push origin "$new_tag"
-            echo "[OK] Rebuild triggered for $base_name by pushing tag $new_tag"
+            if git tag -a "$new_tag" -m "Automated rebuild of $base_name from $latest_release_tag" && git push origin "$new_tag"; then
+              echo "[OK] Rebuild triggered for $base_name by pushing tag $new_tag"
+            else
+              echo "::error::Could not create or push rebuild tag $new_tag for $base_name; continuing with the remaining images."
+              git tag -d "$new_tag" > /dev/null 2>&1 || true
+              failed_rebuilds="${failed_rebuilds} ${base_name}"
+            fi
           done
+          echo "failed_rebuilds=${failed_rebuilds# }" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
 
@@ -375,3 +388,13 @@ jobs:
             exit 1
           fi
           echo "[OK] every published :latest passes the gate"
+
+      # Runs last, even after a failed verification, so a rebuild that could not
+      # be triggered for some image still fails the run after the others went out.
+      - name: Fail if any rebuild could not be triggered
+        if: always() && steps.scan_check_rebuild.outputs.failed_rebuilds != ''
+        env:
+          FAILED_REBUILDS: ${{ steps.scan_check_rebuild.outputs.failed_rebuilds }}
+        run: |
+          echo "::error::Rebuild could not be triggered for: ${FAILED_REBUILDS}"
+          exit 1

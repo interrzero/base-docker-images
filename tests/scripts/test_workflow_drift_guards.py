@@ -220,13 +220,20 @@ class PublishWorkflowPullRequestDiffTest(unittest.TestCase):
         self.git(repo, "commit", "-q", "-m", "BASE")
         return repo, self.git(repo, "rev-parse", "HEAD")
 
-    def run_pr_step(self, delete_path: str) -> tuple[dict[str, str], str]:
-        """Delete one path in a HEAD commit, run the step, return its outputs."""
-        repo, base = self.make_repo(delete_path.replace("/", "_"))
-        self.git(repo, "rm", "-q", delete_path)
-        self.git(repo, "commit", "-q", "-m", f"delete {delete_path}")
+    def run_pr_step(
+        self, delete_path: str, rename_to: str = ""
+    ) -> tuple[dict[str, str], str]:
+        """Delete (or rename) one path in a HEAD commit, run the step, return its outputs."""
+        label = (delete_path + "-" + rename_to).replace("/", "_")
+        repo, base = self.make_repo(label)
+        if rename_to:
+            self.git(repo, "mv", delete_path, rename_to)
+            self.git(repo, "commit", "-q", "-m", f"rename {delete_path}")
+        else:
+            self.git(repo, "rm", "-q", delete_path)
+            self.git(repo, "commit", "-q", "-m", f"delete {delete_path}")
         head = self.git(repo, "rev-parse", "HEAD")
-        output_file = self.tmp / f"{delete_path.replace('/', '_')}.out"
+        output_file = self.tmp / f"{label}.out"
         output_file.write_text("", encoding="utf-8")
         env = dict(self.env)
         env.update(
@@ -273,6 +280,19 @@ class PublishWorkflowPullRequestDiffTest(unittest.TestCase):
         self.assertEqual(outputs.get("dockerfile_found"), "false", log)
         self.assertEqual(outputs.get("tag"), PR_REF, log)
 
+        # Case C: renaming a file an image still COPYs must build that image
+        # too (rename detection would list only the new path, which no image
+        # owns, and the broken COPY would first fail after merge).
+        outputs, log = self.run_pr_step("scripts/alpha-input.sh", "scripts/alpha-moved.sh")
+        self.assertEqual(outputs.get("dockerfile_found"), "true", log)
+        self.assertEqual(outputs.get("tag"), "release/alpha/v0.0.0-pr", log)
+
+        # Case D: retiring a Dockerfile by renaming it to deprecated.* (as
+        # fips-base was) selects nothing.
+        outputs, log = self.run_pr_step("Dockerfile.beta", "deprecated.Dockerfile.beta")
+        self.assertEqual(outputs.get("dockerfile_found"), "false", log)
+        self.assertEqual(outputs.get("tag"), PR_REF, log)
+
         # Secondary text check: the Dockerfile pick filters deletions itself.
         branch = code_lines("\n".join(pull_request_branch(self.script)))
         picked = [line for line in branch if line.startswith("modified_dockerfile=")]
@@ -307,6 +327,12 @@ class DailyScanWorkflowTest(unittest.TestCase):
                 re.search(r'\bgit tag\s+"\$\{?new_tag\}?"\s*$', line),
                 f"bare lightweight tag: {line}",
             )
+        # Each created tag must also be pushed, or the rebuild never publishes.
+        code = code_lines(run_script(block))
+        self.assertTrue(
+            any(re.search(r'\bgit push\b.*"\$\{?new_tag\}?"', line) for line in code),
+            "the rebuild step creates a tag but never pushes it",
+        )
 
     def test_no_rebuild_cooldown_remains(self):
         for knob in (
@@ -328,6 +354,26 @@ class DailyScanWorkflowTest(unittest.TestCase):
                 following.strip().startswith("inputs:"),
                 "workflow_dispatch declares inputs",
             )
+
+    def test_rebuild_loop_is_best_effort_and_failures_fail_the_job(self):
+        # One image's failed tag or push must not stop the rebuild of the
+        # others; the failures must still fail the run, in a last step.
+        _name, block = rebuild_tag_step(self.text)
+        code = code_lines(run_script(block))
+        guarded = [
+            line for line in code
+            if line.startswith("if ") and "git push" in line and line.rstrip().endswith("then")
+        ]
+        self.assertTrue(guarded, "the tag push is not guarded: a failure would abort the loop")
+        self.assertTrue(
+            any("failed_rebuilds=" in line and "GITHUB_OUTPUT" in line for line in code),
+            "failed rebuilds are not exported as a step output",
+        )
+        self.assertIn(
+            "if: always() && steps.scan_check_rebuild.outputs.failed_rebuilds != ''",
+            self.text,
+            "no final always() step fails the job on failed rebuilds",
+        )
 
     def test_scan_and_rebuild_runs_only_on_default_branch(self):
         # The job pushes release/** tags with PAT_TOKEN; a dispatch from any
