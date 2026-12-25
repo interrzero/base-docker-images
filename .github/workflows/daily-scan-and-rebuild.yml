@@ -48,7 +48,7 @@ jobs:
       actions: read      # read prior run metadata when applying the rebuild cooldown
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -96,7 +96,7 @@ jobs:
       - name: Install Trivy scanner
         uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
-          version: v0.76.2
+          version: v0.77.0
           cache: true
 
       - name: Record the Trivy version in use
@@ -392,7 +392,7 @@ jobs:
               echo "::error::published ${ref} still has fixable MEDIUM+ findings"
               cat "$log"
               stale=$((stale + 1))
-              ./scripts/publish-failure-issue.sh open "$base_name" "$RUN_URL" || true
+              FINDINGS_FILE="$log" ./scripts/publish-failure-issue.sh open "$base_name" "$RUN_URL" || true
               break
             done
           done < <(find . -maxdepth 1 -name 'Dockerfile.*' ! -name 'deprecated.Dockerfile.*')

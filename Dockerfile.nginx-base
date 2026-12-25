@@ -1,5 +1,5 @@
 # Using the custom NGINX image from chainguard
-FROM cgr.dev/chainguard/nginx:latest-dev@sha256:7e4fdc79528638b6e64e202d710355008675c3886c863313dfb0519a17cc1dc2 AS builder
+FROM cgr.dev/chainguard/nginx:latest-dev@sha256:7cf40cf269df4e9368fa683b2d3a428d6fda4c456274100d25887c1d2b57a8d6 AS builder
 
 # Switching to root user for package installation
 USER root
@@ -58,7 +58,7 @@ USER nginx
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 
 # Start the second stage of the Dockerfile
-FROM cgr.dev/chainguard/nginx:latest@sha256:4ac89a9a480cb9108ed55825a4f1fdedcc27148d580de02b647b2bc2533d39b7
+FROM cgr.dev/chainguard/nginx:latest@sha256:97b5c79c72a8c954fae7fd2b02579cd6717d6a0e26550a7fa623cc0127c87d39
 
 # Copy compiled modules only if the directory exists
 COPY --from=builder /usr/local/nginx/modules/*.so /var/lib/nginx/modules/

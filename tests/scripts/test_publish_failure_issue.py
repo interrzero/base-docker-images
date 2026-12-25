@@ -49,8 +49,9 @@ if args[:2] == ["run", "view"]:
 if args[:2] == ["issue", "list"]:
     sys.exit(0)
 if args[:2] in (["issue", "create"], ["issue", "edit"]):
-    (state / "title").write_text(option("--title"))
-    (state / "body").write_text(option("--body"))
+    # Scanner text may hold bytes that are not valid UTF-8; keep them as is.
+    (state / "title").write_text(option("--title"), errors="surrogateescape")
+    (state / "body").write_text(option("--body"), errors="surrogateescape")
     sys.exit(0)
 if args[0] == "api":
     path = next(a for a in args[1:] if not a.startswith("-"))
@@ -139,6 +140,33 @@ GATE_FAILURE = (
 # A job that passed is never read, even if its log mentions a CVE.
 PASSING_JOB = "2026-10-21T15:01:00.0000000Z echo CVE-2099-0001 is only an example\n"
 
+# What the daily "verify the published :latest" step holds in its own "$log"
+# file: trivy's table output for one image, captured before the step fails.
+# The step runs inside the job it reports on, so the script cannot read that
+# job's log; the caller hands this file over as FINDINGS_FILE instead. The
+# same CVE covers busybox-binsh and ssl_client on continuation rows that do
+# not repeat the CVE id (issue #589, run 50099998145).
+DAILY_SCAN_LOG = """\
+2026-12-17T16:25:07Z\tINFO\t[alpine] Detecting vulnerabilities...
+
+ghcr.io/example/base-images/fips-base-linux-arm64:latest (alpine 3.25.0)
+========================================================================
+Total: 3 (MEDIUM: 3, HIGH: 0, CRITICAL: 0)
+
+| Library       | Vulnerability  | Severity | Status | Installed Version | Fixed Version | Title                                                      |
+| busybox       | CVE-2026-38753 | MEDIUM   | fixed  | 1.38.0-r9         | 1.38.0-r10    | busybox: Busybox: Denial of Service via crafted AWK script |
+| busybox-binsh |                |          |        |                   |               |                                                            |
+| ssl_client    |                |          |        |                   |               |                                                            |
+"""
+
+# Scanner output with no finding rows at all.
+NO_CVE_SCAN_LOG = """\
+2026-12-17T06:12:01Z\tINFO\t[wolfi] Detecting vulnerabilities...
+2026-12-17T06:12:02Z\tWARN\tsomething went wrong reading the image config
+"""
+
+WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
+
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "needs jq and bash")
 class PublishFailureIssueTest(unittest.TestCase):
@@ -154,7 +182,14 @@ class PublishFailureIssueTest(unittest.TestCase):
         self.env = {
             key: value
             for key, value in os.environ.items()
-            if key not in ("TAG_SHA", "MAIN_REF", "GITHUB_REPOSITORY", "GH_TOKEN")
+            if key
+            not in (
+                "TAG_SHA",
+                "MAIN_REF",
+                "GITHUB_REPOSITORY",
+                "GH_TOKEN",
+                "FINDINGS_FILE",
+            )
         }
         self.env.update(
             PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -174,16 +209,42 @@ class PublishFailureIssueTest(unittest.TestCase):
         (self.state / "job-12.log").write_text(failing_log)
         (self.state / "job-13.log").write_text(PASSING_JOB)
 
-    def open_issue(self, image: str = "nginx-base") -> tuple[str, str]:
+    def open_issue(
+        self,
+        image: str = "nginx-base",
+        run_id: str | None = "1001",
+        findings_file: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[str, str]:
+        args = ["bash", str(SCRIPT), "open", image, "https://example.invalid/run"]
+        if run_id is not None:
+            args.append(run_id)
+        env = dict(self.env)
+        if findings_file is not None:
+            env["FINDINGS_FILE"] = findings_file
+        env.update(extra_env or {})
         result = subprocess.run(
-            ["bash", str(SCRIPT), "open", image, "https://example.invalid/run", "1001"],
-            env=self.env,
+            args,
+            env=env,
             capture_output=True,
             text=True,
+            errors="surrogateescape",
             timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        return (self.state / "title").read_text(), (self.state / "body").read_text()
+        self.stderr = result.stderr
+        return (
+            (self.state / "title").read_text(errors="surrogateescape"),
+            (self.state / "body").read_text(errors="surrogateescape"),
+        )
+
+    def findings_file(self, content: str | bytes) -> str:
+        path = self.state / "scan.log"
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content)
+        return str(path)
 
     def test_a_cve_failure_is_titled_with_its_findings(self):
         self.failed_run(TRIVY_FAILURE)
@@ -237,6 +298,350 @@ class PublishFailureIssueTest(unittest.TestCase):
             "nginx-base: publish blocked by a failing gate check (no CVE findings)",
         )
         self.assertIn("could not extract the finding table", body)
+
+    def test_an_in_job_caller_hands_over_its_scanner_output(self):
+        # Issue #589: the daily verify step has no run id to give and could
+        # not read its own job's log if it had one, so before FINDINGS_FILE
+        # the issue claimed "no CVE findings" over a MEDIUM CVE.
+        title, body = self.open_issue(
+            "fips-base", run_id=None, findings_file=self.findings_file(DAILY_SCAN_LOG)
+        )
+        self.assertEqual(
+            title, "fips-base: publish blocked by 1 fixable MEDIUM+ finding(s)"
+        )
+        self.assertIn("CVE-2026-38753", body)
+        self.assertIn("Total: 3 (MEDIUM: 3, HIGH: 0, CRITICAL: 0)", body)
+        self.assertNotIn("could not extract the finding table", body)
+        # The file is the source; no job log is fetched for it.
+        calls = (self.state / "calls.log").read_text()
+        self.assertNotIn("/jobs", calls)
+
+    def test_an_empty_findings_file_variable_keeps_the_run_id_path(self):
+        self.failed_run(TRIVY_FAILURE)
+        title, body = self.open_issue(findings_file="")
+        self.assertEqual(
+            title, "nginx-base: publish blocked by 1 fixable MEDIUM+ finding(s)"
+        )
+        self.assertIn("CVE-2026-111943", body)
+
+    def test_a_missing_findings_file_falls_back_with_a_warning(self):
+        missing = str(self.state / "no-such-scan.log")
+        title, body = self.open_issue(run_id=None, findings_file=missing)
+        self.assertEqual(
+            title,
+            "nginx-base: publish blocked by a failing gate check (no CVE findings)",
+        )
+        self.assertIn("could not extract the finding table", body)
+        self.assertIn("no-such-scan.log", self.stderr)
+
+    def test_a_missing_findings_file_still_uses_the_run_id(self):
+        self.failed_run(TRIVY_FAILURE)
+        missing = str(self.state / "no-such-scan.log")
+        title, body = self.open_issue(findings_file=missing)
+        self.assertEqual(
+            title, "nginx-base: publish blocked by 1 fixable MEDIUM+ finding(s)"
+        )
+        self.assertIn("CVE-2026-111943", body)
+
+    def test_a_findings_file_without_finding_rows_says_so_and_shows_its_tail(self):
+        # A readable file that yields no finding rows (a killed or truncated
+        # scan) must not repeat the #589 wording "no CVE findings". The title
+        # keeps the "publish blocked" prefix so the open issue is reused.
+        title, body = self.open_issue(
+            run_id=None, findings_file=self.findings_file(NO_CVE_SCAN_LOG)
+        )
+        self.assertEqual(
+            title, "nginx-base: publish blocked - scanner output had no finding rows"
+        )
+        self.assertIn("something went wrong reading the image config", body)
+        self.assertIn("no finding rows", self.stderr)
+
+    def test_an_empty_findings_file_says_so_with_an_empty_block(self):
+        title, body = self.open_issue(
+            run_id=None, findings_file=self.findings_file("")
+        )
+        self.assertEqual(
+            title, "nginx-base: publish blocked - scanner output had no finding rows"
+        )
+        self.assertEqual(len(fence_lines(body)), 2, body)
+        self.assertEqual([line for line in fenced(body) if line.strip()], [])
+        self.assertNotIn("could not extract the finding table", body)
+        self.assertIn("no finding rows", self.stderr)
+
+    def test_a_findings_file_wins_over_a_run_id(self):
+        self.failed_run(TRIVY_FAILURE)
+        title, body = self.open_issue(
+            "fips-base", findings_file=self.findings_file(DAILY_SCAN_LOG)
+        )
+        self.assertEqual(
+            title, "fips-base: publish blocked by 1 fixable MEDIUM+ finding(s)"
+        )
+        self.assertIn("CVE-2026-38753", body)
+        self.assertNotIn("CVE-2026-111943", body)
+        calls = (self.state / "calls.log").read_text()
+        self.assertNotIn("/jobs", calls)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read a mode 000 file")
+    def test_an_unreadable_findings_file_falls_back_to_the_run_id(self):
+        self.failed_run(TRIVY_FAILURE)
+        path = self.findings_file(DAILY_SCAN_LOG)
+        os.chmod(path, 0)
+        self.addCleanup(os.chmod, path, 0o600)
+        title, body = self.open_issue(findings_file=path)
+        self.assertEqual(
+            title, "nginx-base: publish blocked by 1 fixable MEDIUM+ finding(s)"
+        )
+        self.assertIn("CVE-2026-111943", body)
+        self.assertNotIn("CVE-2026-38753", body)
+        self.assertIn("scan.log", self.stderr)
+
+    def test_a_directory_as_findings_file_falls_back_to_the_run_id(self):
+        self.failed_run(TRIVY_FAILURE)
+        directory = self.state / "scan-dir"
+        directory.mkdir()
+        title, body = self.open_issue(findings_file=str(directory))
+        self.assertEqual(
+            title, "nginx-base: publish blocked by 1 fixable MEDIUM+ finding(s)"
+        )
+        self.assertIn("CVE-2026-111943", body)
+        self.assertIn("is not a readable regular file", self.stderr)
+
+    def test_echoed_run_block_source_in_the_failed_step_is_not_a_finding(self):
+        self.assertIn("CVE-2099-9999", ECHOED_SOURCE_FAILURE)
+        self.failed_run(ECHOED_SOURCE_FAILURE)
+        title, body = self.open_issue()
+        self.assertEqual(
+            title, "nginx-base: publish blocked by 1 fixable MEDIUM+ finding(s)"
+        )
+        self.assertNotIn("CVE-2099-9999", body)
+
+    def test_a_findings_file_body_copies_the_table_from_total_in_order(self):
+        # Issue #589: busybox-binsh and ssl_client are continuation rows of
+        # the busybox CVE; the body is trivy's table, in trivy's order.
+        title, body = self.open_issue(
+            "fips-base", run_id=None, findings_file=self.findings_file(DAILY_SCAN_LOG)
+        )
+        self.assertEqual(
+            title, "fips-base: publish blocked by 1 fixable MEDIUM+ finding(s)"
+        )
+        lines = DAILY_SCAN_LOG.rstrip("\n").split("\n")
+        start = next(i for i, line in enumerate(lines) if line.startswith("Total: 3"))
+        self.assertEqual(fenced(body), lines[start:])
+        self.assertLess(body.index("Total: 3"), body.index("| busybox  "))
+        self.assertLess(body.index("| busybox  "), body.index("| busybox-binsh"))
+        self.assertLess(body.index("| busybox-binsh"), body.index("| ssl_client"))
+
+    def test_a_long_table_is_capped_with_a_marker(self):
+        rows = [
+            "| pkg%02d | CVE-2026-%05d | MEDIUM | fixed | 1 | 2 | t |" % (i, 10000 + i)
+            for i in range(70)
+        ]
+        content = (
+            "2026-12-17T16:25:07Z\tINFO\tDetecting vulnerabilities...\n\n"
+            "Total: 70 (MEDIUM: 70, HIGH: 0, CRITICAL: 0)\n\n" + "\n".join(rows) + "\n"
+        )
+        title, body = self.open_issue(
+            run_id=None, findings_file=self.findings_file(content)
+        )
+        self.assertTrue(title.startswith("nginx-base: publish blocked by "), title)
+        lines = content.rstrip("\n").split("\n")
+        start = next(i for i, line in enumerate(lines) if line.startswith("Total: 70"))
+        expected = lines[start : start + 60] + ["... truncated - see the run log"]
+        self.assertEqual(fenced(body), expected)
+
+    def test_scanner_text_cannot_close_the_fence_or_mention_anyone(self):
+        content = (
+            DAILY_SCAN_LOG
+            + "| evil | CVE-2026-77777 | MEDIUM | fixed | 1 | 2 | x ``` @someone y |\n"
+        )
+        title, body = self.open_issue(
+            run_id=None, findings_file=self.findings_file(content)
+        )
+        fences = fence_lines(body)
+        self.assertEqual(len(fences), 2, body)
+        lines = body.split("\n")
+        for index in fences:
+            self.assertEqual(set(lines[index]), {"`"}, lines[index])
+            self.assertGreater(len(lines[index]), 3, lines[index])
+        self.assertEqual(lines[fences[0]], lines[fences[1]])
+        mention = next(i for i, line in enumerate(lines) if "@someone" in line)
+        self.assertLess(fences[0], mention)
+        self.assertLess(mention, fences[1])
+
+    def test_control_bytes_are_removed_from_every_body_source(self):
+        esc = chr(27)
+        file_row = "| evil | CVE-2026-77778 | MEDIUM | fixed | 1 | 2 | x%s[31my |\n" % esc
+        run_row = (
+            "2026-10-21T15:04:52.8610571Z | evil | CVE-2026-77779 | HIGH | fixed"
+            " | 1 | 2 | x%s[31my |\n" % esc
+        )
+        sources = {
+            "file": ("CVE-2026-77778", None, DAILY_SCAN_LOG + file_row),
+            "run-id": (
+                "CVE-2026-77779",
+                TRIVY_FAILURE.replace(
+                    "2026-10-21T15:04:52.8652064Z ##[error]Process",
+                    run_row + "2026-10-21T15:04:52.8652064Z ##[error]Process",
+                ),
+                None,
+            ),
+            "gate-errors": (
+                "setuptools-84.0.0",
+                GATE_FAILURE.replace(
+                    "setuptools-84.0.0.dist-info", "setuptools-84.0.0%s[31m.dist-info" % esc
+                ),
+                None,
+            ),
+        }
+        for name, (marker, job_log, file_content) in sources.items():
+            with self.subTest(source=name):
+                if job_log is not None:
+                    self.assertIn(esc, job_log)
+                    self.failed_run(job_log)
+                    title, body = self.open_issue()
+                else:
+                    title, body = self.open_issue(
+                        run_id=None, findings_file=self.findings_file(file_content)
+                    )
+                self.assertIn(marker, body)
+                self.assertNotIn(esc, body)
+
+    def test_a_findings_file_holding_only_a_total_line_has_no_finding_rows(self):
+        # A "Total:" line is not a finding row; without CVE/GHSA rows the
+        # issue must not repeat the #589 wording "no CVE findings".
+        content = "Total: 3 (MEDIUM: 3, HIGH: 0, CRITICAL: 0)\n"
+        title, body = self.open_issue(
+            run_id=None, findings_file=self.findings_file(content)
+        )
+        self.assertEqual(
+            title, "nginx-base: publish blocked - scanner output had no finding rows"
+        )
+        self.assertEqual(fenced(body), [content.rstrip("\n")])
+        self.assertIn("no finding rows", self.stderr)
+
+    def test_a_scan_cut_off_after_its_total_line_has_no_finding_rows(self):
+        lines = DAILY_SCAN_LOG.split("\n")
+        end = next(i for i, line in enumerate(lines) if line.startswith("Total: 3")) + 1
+        content = "\n".join(lines[:end]) + "\n"
+        title, body = self.open_issue(
+            "fips-base", run_id=None, findings_file=self.findings_file(content)
+        )
+        self.assertEqual(
+            title, "fips-base: publish blocked - scanner output had no finding rows"
+        )
+        self.assertEqual(fenced(body), lines[:end])
+        self.assertIn("no finding rows", self.stderr)
+
+    def test_a_tab_in_a_finding_row_is_kept(self):
+        row = "| tabbed | CVE-2026-77781 | MEDIUM | fixed | 1 | 2 | a%sb |" % chr(9)
+        title, body = self.open_issue(
+            "fips-base",
+            run_id=None,
+            findings_file=self.findings_file(DAILY_SCAN_LOG + row + "\n"),
+        )
+        self.assertIn(row, fenced(body))
+
+    def test_a_findings_file_without_finding_rows_shows_only_its_last_20_lines(self):
+        lines = [
+            "2026-12-17T06:12:%02dZ%sINFO%sscan progress line %02d"
+            % (i, chr(9), chr(9), i)
+            for i in range(30)
+        ]
+        title, body = self.open_issue(
+            run_id=None, findings_file=self.findings_file("\n".join(lines) + "\n")
+        )
+        self.assertEqual(
+            title, "nginx-base: publish blocked - scanner output had no finding rows"
+        )
+        self.assertEqual(fenced(body), lines[-20:])
+
+    def test_the_fence_is_three_backticks_unless_the_text_needs_more(self):
+        title, body = self.open_issue(
+            "fips-base", run_id=None, findings_file=self.findings_file(DAILY_SCAN_LOG)
+        )
+        lines = body.split("\n")
+        self.assertEqual([lines[i] for i in fence_lines(body)], ["`" * 3] * 2)
+        row = "| evil | CVE-2026-77782 | MEDIUM | fixed | 1 | 2 | x %s y |\n" % (
+            "`" * 5
+        )
+        title, body = self.open_issue(
+            "fips-base",
+            run_id=None,
+            findings_file=self.findings_file(DAILY_SCAN_LOG + row),
+        )
+        lines = body.split("\n")
+        self.assertEqual([lines[i] for i in fence_lines(body)], ["`" * 6] * 2)
+
+    def test_a_byte_that_is_not_utf8_still_files_the_issue(self):
+        # Scanner text is not guaranteed to be valid UTF-8. Under a UTF-8
+        # locale some awk builds stop on such a byte, and the caller ignores
+        # the script's exit status, so no issue would be filed at all.
+        row = (
+            b"| evil | CVE-2026-77783 | MEDIUM | fixed | 1 | 2 | x "
+            + bytes([0xFF])
+            + b"`" * 6
+            + b" y |\n"
+        )
+        title, body = self.open_issue(
+            "fips-base",
+            run_id=None,
+            findings_file=self.findings_file(DAILY_SCAN_LOG.encode() + row),
+            extra_env={"LC_ALL": "en_US.UTF-8"},
+        )
+        # Both CVE rows are counted: the extraction and count run with byte
+        # semantics, so the bad byte neither stops sed nor turns grep binary.
+        self.assertEqual(
+            title, "fips-base: publish blocked by 2 fixable MEDIUM+ finding(s)"
+        )
+        self.assertIn("CVE-2026-77783", body)
+        lines = body.split("\n")
+        self.assertEqual([lines[i] for i in fence_lines(body)], ["`" * 7] * 2)
+
+
+# The failing trivy step also echoes a run-block source line that names a CVE;
+# GitHub marks such lines with 36;1m and they are never findings.
+ECHOED_SOURCE_FAILURE = TRIVY_FAILURE.replace(
+    "2026-10-21T15:04:52.8607307Z Total: 1",
+    '2026-10-21T15:04:52.8600000Z [36;1mecho "CVE-2099-9999 sits in run-block source"[0m\n'
+    "2026-10-21T15:04:52.8607307Z Total: 1",
+)
+
+
+def fence_lines(body: str) -> list[int]:
+    """Indexes of the body lines that open or close a code fence."""
+    return [i for i, line in enumerate(body.split("\n")) if line.startswith("```")]
+
+
+def fenced(body: str) -> list[str]:
+    """The body lines between the first and the last fence line."""
+    fences = fence_lines(body)
+    return body.split("\n")[fences[0] + 1 : fences[-1]]
+
+
+class WorkflowCallerTest(unittest.TestCase):
+    def test_the_daily_verify_step_hands_over_its_scanner_output(self):
+        text = (WORKFLOWS / "daily-scan-and-rebuild.yml").read_text()
+        calls = [
+            line.strip()
+            for line in text.splitlines()
+            if "publish-failure-issue.sh open" in line
+        ]
+        self.assertTrue(calls, "daily-scan-and-rebuild.yml no longer opens issues")
+        for call in calls:
+            self.assertEqual(
+                call,
+                'FINDINGS_FILE="$log" ./scripts/publish-failure-issue.sh open'
+                ' "$base_name" "$RUN_URL" || true',
+            )
+
+    def test_the_publish_workflow_still_passes_its_run_id(self):
+        text = (WORKFLOWS / "publish-base-images.yml").read_text()
+        calls = [
+            line for line in text.splitlines() if "publish-failure-issue.sh open" in line
+        ]
+        self.assertTrue(calls, "publish-base-images.yml no longer opens issues")
+        for call in calls:
+            self.assertIn('"$RUN_ID"', call)
 
 
 if __name__ == "__main__":

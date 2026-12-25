@@ -14,10 +14,67 @@
 #
 # Usage:
 #   publish-failure-issue.sh open  <image> <run-url> [run-id]
+#   FINDINGS_FILE=<scanner-output> publish-failure-issue.sh open <image> <run-url>
 #   publish-failure-issue.sh close <image> <run-url>
+#
+# Where the findings come from, in "open" mode:
+#   FINDINGS_FILE set and readable - read from that file. For a caller that
+#     runs INSIDE the job that is failing (the daily check of the published
+#     :latest): that job's log is not readable until the job ends, so a run id
+#     cannot help it, but it already holds the scanner output it just printed.
+#     Without this, issue #589 claimed "no CVE findings" for a MEDIUM CVE.
+#   otherwise, with a run id - read from the logs of that run's FAILED JOBS.
+#   FINDINGS_FILE set but not a readable regular file (missing, unreadable, a
+#     directory) - warn on stderr and use the run id path.
+#
+# What the issue shows, from FINDINGS_FILE:
+#   title - the count of CVE/GHSA rows, by the same rule as the run id path.
+#   body  - trivy's table as printed: the file's lines from the first line
+#     matching "Total: <n>" to the end of the file, in the file's order (no
+#     sorting, no de-duplication), so continuation rows that name further
+#     affected packages are kept. Over 60 lines, the first 60 are kept and the
+#     line "... truncated - see the run log" is added. A file with finding
+#     rows but no "Total:" line shows the rows themselves.
+#   A readable file with no finding rows at all - no CVE or GHSA row; a
+#     "Total:" line alone is not one (an empty, truncated or killed scan, or
+#     one cut off right after its "Total:" line) - is titled "<image>: publish blocked - scanner output had no finding
+#     rows" - the same prefix, so the open issue is still reused - with the
+#     file's last 20 lines as the body, and a warning on stderr.
+#
+# Scanner text is untrusted (an advisory title is written by a third party).
+# Whatever the body source - the file, the failed job logs or a gate's error
+# lines - control bytes other than tab and newline are deleted, and the text
+# is fenced with one more backtick than its longest backtick run (at least
+# three), so nothing in it can close the fence and render as markdown.
 #
 # Requires gh with issues:write. GH_TOKEN must be set by the caller.
 set -euo pipefail
+# Byte semantics for every text tool below (grep, sed, awk, sort, tr): scanner
+# text is untrusted and may hold bytes that are not valid UTF-8. Under a UTF-8
+# locale such a byte makes some sed and awk builds stop and makes GNU grep treat
+# the input as binary, which drops finding rows from the count and the body.
+export LC_ALL=C
+
+# The scanner lines out of a log (stdin): CVE and GHSA rows and trivy's
+# "Total: N" lines. GitHub echoes run-block source into the log prefixed with
+# an escape sequence containing 36;1m; those lines are never taken as output.
+# Anchor on the ISO timestamp rather than a token count: a log line may carry
+# a job and step prefix before "<timestamp> ", and spaces inside that prefix
+# break any field-count assumption.
+extract_findings() {
+  grep -vF '36;1m' \
+    | grep -E 'CVE-[0-9]|GHSA-|Total: [0-9]' \
+    | sed -E 's/^.*[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' \
+    | grep -v '^[[:space:]]*#' \
+    | sort -u | head -40 || true
+}
+
+# How many finding rows (CVE or GHSA) are among extracted scanner lines on
+# stdin. A "Total:" line is not a finding row. Both the title count and the
+# FINDINGS_FILE "no finding rows" decision use this one rule.
+count_rows() {
+  grep -cE 'CVE-[0-9]|GHSA-' || true
+}
 
 MODE="${1:?usage: publish-failure-issue.sh <open|close> <image> <run-url> [run-id]}"
 IMAGE="${2:?missing image name}"
@@ -75,7 +132,38 @@ case "$MODE" in
   open)
     findings=""
     gate_errors=""
-    if [ -n "$RUN_ID" ]; then
+    # What goes inside the fence, and whether the file had no finding rows.
+    report=""
+    no_rows=""
+    findings_file="${FINDINGS_FILE:-}"
+    if [ -n "$findings_file" ] && { [ ! -f "$findings_file" ] || [ ! -r "$findings_file" ]; }; then
+      echo "warning: FINDINGS_FILE ${findings_file} is not a readable regular file; falling back to the run id" >&2
+      findings_file=""
+    fi
+    if [ -n "$findings_file" ]; then
+      # The caller's own scanner output: see "Where the findings come from"
+      # and "What the issue shows". The count comes from the finding rows.
+      findings="$(extract_findings < "$findings_file")"
+      if [ "$(printf '%s\n' "$findings" | count_rows)" -gt 0 ]; then
+        # trivy's table from its first "Total:" line on, as printed; the cap
+        # is applied inside awk so no reader closes the pipe early. LC_ALL=C:
+        # byte semantics, so a byte that is not valid UTF-8 cannot stop awk.
+        report="$(LC_ALL=C awk -v max=60 '
+          !found && /Total: [0-9]/ { found = 1 }
+          found {
+            n++
+            if (n <= max) print
+            else if (n == max + 1) print "... truncated - see the run log"
+          }
+        ' "$findings_file")"
+        # Finding rows but no "Total:" line: show the rows, not an empty block.
+        [ -n "$report" ] || report="$findings"
+      else
+        no_rows=1
+        echo "warning: FINDINGS_FILE ${findings_file} has no finding rows; the issue shows its last 20 lines" >&2
+        report="$(tail -n 20 "$findings_file")"
+      fi
+    elif [ -n "$RUN_ID" ]; then
       # Pull the gate's own table out of the failed jobs rather than re-scanning,
       # so the issue shows exactly what blocked it.
       #
@@ -124,15 +212,7 @@ case "$MODE" in
         END { if (err) printf "%s", buf }
       ')"
 
-      # Anchor on the ISO timestamp rather than a token count: a log line may
-      # carry a job and step prefix before "<timestamp> ", and spaces inside
-      # that prefix break any field-count assumption.
-      findings="$(printf '%s\n' "$failed_steps" \
-        | grep -vF '36;1m' \
-        | grep -E 'CVE-[0-9]|GHSA-|Total: [0-9]' \
-        | sed -E 's/^.*[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' \
-        | grep -v '^[[:space:]]*#' \
-        | sort -u | head -40 || true)"
+      findings="$(printf '%s\n' "$failed_steps" | extract_findings)"
       # What a failing gate check said, for failures that are not CVEs: from
       # the first "##[error]" of each failed step until the runner's "Process
       # completed with exit code" line that closes it, so the detail printed
@@ -156,14 +236,37 @@ case "$MODE" in
     # fixable MEDIUM+ findings" reads as nonsense and buries the real reason.
     # Observed for real: issue #468 said exactly that about a healthy image.
     # Counted from the scanner lines only, before any gate message is added.
-    count="$(printf '%s\n' "$findings" | grep -cE 'CVE-[0-9]|GHSA-' || true)"
-    [ -n "$findings" ] || findings="${gate_errors}"
-    [ -n "$findings" ] || findings="(could not extract the finding table; see the run log)"
-    if [ "${count:-0}" -gt 0 ]; then
+    count="$(printf '%s\n' "$findings" | count_rows)"
+    if [ -z "$no_rows" ] && [ -z "$report" ]; then
+      report="$findings"
+      [ -n "$report" ] || report="${gate_errors}"
+      [ -n "$report" ] || report="(could not extract the finding table; see the run log)"
+    fi
+    if [ -n "$no_rows" ]; then
+      title="${prefix} - scanner output had no finding rows"
+    elif [ "${count:-0}" -gt 0 ]; then
       title="${prefix} by ${count} fixable MEDIUM+ finding(s)"
     else
       title="${prefix} by a failing gate check (no CVE findings)"
     fi
+
+    # Scanner text is untrusted: see the header. Control bytes other than tab
+    # and newline are deleted, then the fence is made one backtick longer than
+    # the longest backtick run in the text (at least three). Both run with
+    # LC_ALL=C: a backtick is one byte, so byte and character runs are equal.
+    report="$(printf '%s\n' "$report" | LC_ALL=C tr -d '\000-\010\013-\037\177')"
+    longest="$(printf '%s\n' "$report" | LC_ALL=C awk '
+      {
+        s = $0
+        while (match(s, /`+/)) {
+          if (RLENGTH > m) m = RLENGTH
+          s = substr(s, RSTART + RLENGTH)
+        }
+      }
+      END { print m + 0 }
+    ')"
+    fence_len=$(( longest + 1 > 3 ? longest + 1 : 3 ))
+    fence="$(printf '%*s' "$fence_len" '' | tr ' ' '`')"
 
     body="$(cat <<BODY
 \`${IMAGE}\` failed its publish gate, so the published \`:latest\` is **stale**
@@ -174,9 +277,9 @@ Run: ${RUN_URL}
 
 ### What the gate reported
 
-\`\`\`
-${findings}
-\`\`\`
+${fence}
+${report}
+${fence}
 
 ### What to do
 
