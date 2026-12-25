@@ -57,6 +57,9 @@ jobs:
         with:
           token: "${{ secrets.PAT_TOKEN }}"
           fetch-depth: 0 # Required to list tags
+          # Fetch the annotated tag objects too: the cooldown check reads
+          # each tag's creatordate (tagger date), which a bare ref lacks.
+          fetch-tags: true
           # The rebuild-tag push below authenticates explicitly via
           # url.insteadOf, so the credential need not persist in the work tree.
           persist-credentials: false
@@ -306,9 +309,16 @@ jobs:
 
             # COOLDOWN CHECK: Skip if recently rebuilt (unless force or critical)
             if [ "$INPUT_IGNORE_COOLDOWN" != "true" ]; then
-              # Get the commit timestamp of the latest tag
-              tag_commit=$(git rev-list -n 1 "$latest_release_tag")
-              tag_timestamp=$(git show -s --format=%ct "$tag_commit")
+              # Age of the latest tag itself, not of the commit it points at:
+              # rebuild tags all land on the same HEAD, so with no new commits
+              # the commit time is days old and every rebuild would pass the
+              # cooldown. creatordate is the tagger date for annotated tags and
+              # falls back to the commit date for older lightweight tags.
+              tag_timestamp=$(git for-each-ref --format='%(creatordate:unix)' "refs/tags/$latest_release_tag")
+              if [ -z "$tag_timestamp" ]; then
+                echo "::error::Could not read the creation date of tag '$latest_release_tag'. Skipping rebuild for $base_name."
+                continue
+              fi
               current_timestamp=$(date +%s)
               hours_since_last_release=$(( (current_timestamp - tag_timestamp) / 3600 ))
 
@@ -342,7 +352,9 @@ jobs:
 
             echo "Creating and pushing rebuild tag: $new_tag"
             git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-            git tag "$new_tag"
+            # Annotated, so the tag carries its own creation time for the
+            # cooldown check above (a lightweight tag only has the commit's).
+            git tag -a "$new_tag" -m "Automated rebuild of $base_name from $latest_release_tag"
             git push origin "$new_tag"
             echo "[OK] Rebuild triggered for $base_name by pushing tag $new_tag"
           done

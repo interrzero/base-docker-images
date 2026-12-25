@@ -25,8 +25,8 @@ use subject to the agency's own risk determination.
 
 Accordingly:
 
-- `fips-base` continues to build and publish until 2026-09-21.
-- On that date `Dockerfile.fips-base` is renamed to
+- `fips-base` built and published until its certificates sunset on 2026-09-21.
+- `Dockerfile.fips-base` has since been renamed to
   `deprecated.Dockerfile.fips-base`, which removes it from release tagging,
   the daily rebuild and the manual build trigger.
 - Tags published before then remain pullable from GHCR indefinitely. They stop
@@ -173,8 +173,8 @@ Enforcement is inherited by anything built on these images, not just the
 works and `hashlib.md5()` raises `UnsupportedDigestmodError`.
 
 The same assertions are encoded as container structure tests in
-`tests/container-structure/fips-140-3.yaml` and
-`tests/container-structure/fips-base.yaml`, and are additionally enforced at
+`tests/container-structure/fips-140-3.yaml` (the retired fips-base config was
+removed with its Dockerfile), and are additionally enforced at
 build time so a misconfiguration fails the build rather than shipping.
 
 Each image also records its provenance at `/tmp/versions.txt`:

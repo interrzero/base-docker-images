@@ -179,7 +179,7 @@ FLOW 4: DAILY VULNERABILITY SCAN & REBUILD
 FLOW 5: MANUAL BUILD TRIGGER
 
   workflow_dispatch (GitHub UI)
-  inputs: images, force_all, reason
+  inputs: images, reason
        |
        v
   +--------------------------------------------------+

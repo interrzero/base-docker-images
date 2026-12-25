@@ -152,7 +152,9 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           if [ "$EVENT_NAME" == "pull_request" ]; then
-            changed_files=$(git diff --name-only "$PR_BASE_SHA" "$HEAD_SHA")
+            # --diff-filter=d leaves deleted paths out: a removed or retired
+            # Dockerfile cannot be built, and a deleted input owns no image.
+            changed_files=$(git diff --name-only --diff-filter=d "$PR_BASE_SHA" "$HEAD_SHA")
             # Only the first changed Dockerfile builds: this job emits a single
             # tag/image-base-name that every downstream job consumes.
             modified_dockerfile=$(printf '%s\n' "$changed_files" | grep "^Dockerfile\\." | head -n 1)
