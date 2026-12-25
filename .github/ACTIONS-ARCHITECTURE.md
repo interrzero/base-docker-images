@@ -174,8 +174,6 @@ FLOW 4: DAILY VULNERABILITY SCAN & REBUILD
   |  |                                                          |
   |  +- Also check: Dockerfile changed since last release?      |
   |  |                                                          |
-  |  +- Cooldown check (24h default, 0h for CRITICAL)           |
-  |  |                                                          |
   |  +- Create rebuild tags: release/<name>/vX.Y.Z+rebuild.TS  |
   |       |                                                     |
   +-------+-----------------------------------------------------+
@@ -188,7 +186,7 @@ FLOW 4: DAILY VULNERABILITY SCAN & REBUILD
 FLOW 5: MANUAL BUILD TRIGGER
 
   workflow_dispatch (GitHub UI)
-  inputs: images, force_all, reason
+  inputs: images, reason
        |
        v
   +--------------------------------------------------+

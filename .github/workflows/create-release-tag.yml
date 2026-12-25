@@ -71,6 +71,7 @@ jobs:
           # limit and failed the whole PR. Scope it to the PR's own diff.
           if [ "$EVENT_NAME" = "pull_request" ]; then
             pr_images=()
+            # --no-renames: list a renamed file's old path too, so a renamed COPY source still maps.
             while IFS= read -r path; do
               [ -n "$path" ] || continue
               while IFS= read -r image; do
@@ -78,7 +79,7 @@ jobs:
                 case " ${pr_images[*]-} " in *" $image "*) continue;; esac
                 pr_images+=("$image")
               done < <(./scripts/image-build-inputs.sh owners "$path")
-            done < <(git diff --name-only "$PR_BASE_SHA" "$PR_HEAD_SHA")
+            done < <(git diff --name-only --no-renames "$PR_BASE_SHA" "$PR_HEAD_SHA")
 
             if [ ${#pr_images[@]} -eq 0 ]; then
               echo "No image build inputs changed in this pull request."

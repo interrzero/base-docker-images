@@ -5,19 +5,14 @@
 name: Manual Build Trigger
 
 on:
-  # checkov:skip=CKV_GHA_7: a manual build needs operator inputs (images, force_all, reason); each reaches run steps only through env (INPUT_IMAGES, INPUT_FORCE_ALL, INPUT_REASON), never interpolated into a script
+  # checkov:skip=CKV_GHA_7: a manual build needs operator inputs (images, reason); each reaches run steps only through env (INPUT_IMAGES, INPUT_REASON), never interpolated into a script
   workflow_dispatch:
     inputs:
       images:
-        description: 'Comma-separated list of images to build (leave empty for all modified images)'
+        description: 'Comma-separated list of images to build (leave empty to build every root Dockerfile.* image)'
         required: false
         default: ''
         type: string
-      force_all:
-        description: 'Force build all images regardless of changes'
-        required: false
-        default: false
-        type: boolean
       reason:
         description: 'Reason for manual build'
         required: false
@@ -147,7 +142,6 @@ jobs:
         env:
           IMAGES_TO_BUILD: ${{ steps.determine_images.outputs.images_to_build }}
           INPUT_REASON: ${{ github.event.inputs.reason }}
-          INPUT_FORCE_ALL: ${{ github.event.inputs.force_all }}
           REPOSITORY: ${{ github.repository }}
         run: |
           images="$IMAGES_TO_BUILD"
@@ -158,7 +152,6 @@ jobs:
           echo "================"
           echo "Reason: $INPUT_REASON"
           echo "Images triggered: $image_count"
-          echo "Force all: $INPUT_FORCE_ALL"
           echo ""
           echo "[INFO] Monitor builds at:"
           echo "https://github.com/${REPOSITORY}/actions"
