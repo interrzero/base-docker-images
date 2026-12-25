@@ -152,12 +152,14 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           if [ "$EVENT_NAME" == "pull_request" ]; then
-            # --diff-filter=d leaves deleted paths out: a removed or retired
-            # Dockerfile cannot be built, and a deleted input owns no image.
-            changed_files=$(git diff --name-only --diff-filter=d "$PR_BASE_SHA" "$HEAD_SHA")
+            # All changed paths, deletions included: a deleted file that an
+            # image still COPYs must still map to that image below, so its
+            # build fails on the PR instead of after merge.
+            changed_files=$(git diff --name-only "$PR_BASE_SHA" "$HEAD_SHA")
             # Only the first changed Dockerfile builds: this job emits a single
-            # tag/image-base-name that every downstream job consumes.
-            modified_dockerfile=$(printf '%s\n' "$changed_files" | grep "^Dockerfile\\." | head -n 1)
+            # tag/image-base-name that every downstream job consumes. Deleted
+            # Dockerfiles (--diff-filter=d) are skipped: they cannot be built.
+            modified_dockerfile=$(git diff --name-only --diff-filter=d "$PR_BASE_SHA" "$HEAD_SHA" | grep "^Dockerfile\\." | head -n 1)
             # No Dockerfile changed: map every changed path to the images that
             # depend on it with scripts/image-build-inputs.sh owners (the same
             # mapping create-release-tag uses; a shared input owns every image).

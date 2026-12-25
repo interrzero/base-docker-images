@@ -19,7 +19,8 @@ insecure: false
 # Same as '--timeout'
 # Default is '5m'. CI loads this file too (trivy reads ./trivy.yaml by
 # default and no workflow passes --timeout or --config), so this value
-# applies to CI scans as well; 2m was tight for the larger images.
+# applies to CI scans as well. 5m matches Trivy's own default and gives
+# headroom for the larger images.
 timeout: 5m
 
 # Same as '--cache-dir'
@@ -50,7 +51,10 @@ list-all-pkgs: false
 
 # Same as '--ignorefile'
 # Default is '.trivyignore'
-# CI passes --ignorefile .trivyignore.yaml (entries with purls and expiries).
+# CI passes --ignorefile .trivyignore.yaml (entries with purls and expiries),
+# so local runs use the same file. The empty .trivyignore at the repo root is
+# kept as the plain-format placeholder Trivy looks for by default; put
+# exceptions in .trivyignore.yaml, not there.
 ignorefile: .trivyignore.yaml
 
 # Same as '--ignore-policy'

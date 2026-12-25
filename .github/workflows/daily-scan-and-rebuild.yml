@@ -5,27 +5,17 @@ on:
   schedule:
     # Runs daily at 10:00 UTC (5 AM EST / 6 AM EDT)
     - cron: '0 10 * * *'
-  # checkov:skip=CKV_GHA_7: operator emergency overrides (force_rebuild, ignore_cooldown) are boolean dispatch inputs; ignore_cooldown reaches run steps only through env (INPUT_IGNORE_COOLDOWN), never interpolated into a script
+  # A manual run takes no inputs: it performs the same scan and the same
+  # rebuild gate as the scheduled one.
   workflow_dispatch:
-    inputs:
-      force_rebuild:
-        description: 'Force rebuild even if within cooldown period'
-        required: false
-        default: false
-        type: boolean
-      ignore_cooldown:
-        description: 'Ignore cooldown period (for emergencies)'
-        required: false
-        default: false
-        type: boolean
 
 env:
   REGISTRY: ghcr.io
   GH_REPO: ${{ github.repository }}
   TRIGGER_SEVERITIES: "CRITICAL,HIGH,MEDIUM"
-  # Cooldown periods in hours - don't rebuild if last release was within this time
-  REBUILD_COOLDOWN_HOURS: "24"  # 1 day (daily rebuilds for both language and non-language)
-  CRITICAL_COOLDOWN_HOURS: "0"  # No cooldown for CRITICAL vulnerabilities
+  # No rebuild cooldown: an image is re-tagged on the first run whose scan
+  # selects it (vulnerabilities found and a newer base image available, or
+  # unreleased Dockerfile changes), so a CVE fix ships within one scan cycle.
 
 # Least privilege by default: the workflow grants nothing, and the single job
 # below widens only what it needs. Without this the run inherits the
@@ -33,7 +23,7 @@ env:
 permissions: {}
 
 # Never cancel: an interrupted run can push some rebuild tags and skip others,
-# leaving the cooldown state inconsistent.
+# leaving some images rebuilt and others not until the next scheduled run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -45,7 +35,6 @@ jobs:
       contents: write    # Needed to push new tags
       packages: read     # Needed to pull images and inspect manifests
       issues: write      # Open or update the publish-blocked issue for a stale image
-      actions: read      # read prior run metadata when applying the rebuild cooldown
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
@@ -57,9 +46,6 @@ jobs:
         with:
           token: "${{ secrets.PAT_TOKEN }}"
           fetch-depth: 0 # Required to list tags
-          # Fetch the annotated tag objects too: the cooldown check reads
-          # each tag's creatordate (tagger date), which a bare ref lacks.
-          fetch-tags: true
           # The rebuild-tag push below authenticates explicitly via
           # url.insteadOf, so the credential need not persist in the work tree.
           persist-credentials: false
@@ -307,37 +293,6 @@ jobs:
             fi
             echo "Latest release tag found: $latest_release_tag"
 
-            # COOLDOWN CHECK: Skip if recently rebuilt (unless force or critical)
-            if [ "$INPUT_IGNORE_COOLDOWN" != "true" ]; then
-              # Age of the latest tag itself, not of the commit it points at:
-              # rebuild tags all land on the same HEAD, so with no new commits
-              # the commit time is days old and every rebuild would pass the
-              # cooldown. creatordate is the tagger date for annotated tags and
-              # falls back to the commit date for older lightweight tags.
-              tag_timestamp=$(git for-each-ref --format='%(creatordate:unix)' "refs/tags/$latest_release_tag")
-              if [ -z "$tag_timestamp" ]; then
-                echo "::error::Could not read the creation date of tag '$latest_release_tag'. Skipping rebuild for $base_name."
-                continue
-              fi
-              current_timestamp=$(date +%s)
-              hours_since_last_release=$(( (current_timestamp - tag_timestamp) / 3600 ))
-
-              cooldown_hours="${REBUILD_COOLDOWN_HOURS:-72}"
-
-              echo "[INFO] Hours since last release for $base_name: $hours_since_last_release (cooldown: ${cooldown_hours}h)"
-
-              if [ "$hours_since_last_release" -lt "$cooldown_hours" ]; then
-                echo "[SKIP] Skipping $base_name: Within ${cooldown_hours}h cooldown period"
-                echo "   Last release: $(date -d "@${tag_timestamp}" 2>/dev/null || date -r "${tag_timestamp}")"
-                echo "   Next eligible: $(date -d "@$((tag_timestamp + cooldown_hours * 3600))" 2>/dev/null || date -r "$((tag_timestamp + cooldown_hours * 3600))")"
-                continue
-              else
-                echo "[OK] $base_name passed cooldown check (${hours_since_last_release}h > ${cooldown_hours}h)"
-              fi
-            else
-              echo "[WARN] Cooldown check skipped (ignore_cooldown=true)"
-            fi
-
             # Extract version and create rebuild tag
             version_part="${latest_release_tag#"release/${base_name}/"}"
             if [ -z "$version_part" ]; then
@@ -352,15 +307,14 @@ jobs:
 
             echo "Creating and pushing rebuild tag: $new_tag"
             git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-            # Annotated, so the tag carries its own creation time for the
-            # cooldown check above (a lightweight tag only has the commit's).
+            # Annotated, so the tag records when each rebuild happened (its
+            # tagger date); a lightweight tag only carries the commit's time.
             git tag -a "$new_tag" -m "Automated rebuild of $base_name from $latest_release_tag"
             git push origin "$new_tag"
             echo "[OK] Rebuild triggered for $base_name by pushing tag $new_tag"
           done
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
-          INPUT_IGNORE_COOLDOWN: ${{ github.event.inputs.ignore_cooldown }}
 
       # Dispatching a rebuild is not the same as the rebuild landing. On
       # 2026-10-02 this job dispatched rebuilds, the publish gate rejected

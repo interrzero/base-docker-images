@@ -34,7 +34,7 @@ This repository is a work in progress, but the produced images are considered st
 ### Latest linux/amd64 Releases
 
 * [fips-140-3-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-140-3-linux-amd64)
-* [fips-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-base-linux-amd64) (retired 2026-09-21, no longer patched)
+* [fips-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-base-linux-amd64) (retired December 2026, no longer patched)
 * [go-1.25-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fgo-1.25-base-linux-amd64)
 * [nginx-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnginx-base-linux-amd64)
 * [nodejs-24-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnodejs-24-base-linux-amd64)
@@ -46,7 +46,7 @@ This repository is a work in progress, but the produced images are considered st
 ### Latest linux/arm64 Releases
 
 * [fips-140-3-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-140-3-linux-arm64)
-* [fips-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-base-linux-arm64) (retired 2026-09-21, no longer patched)
+* [fips-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Ffips-base-linux-arm64) (retired December 2026, no longer patched)
 * [go-1.25-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fgo-1.25-base-linux-arm64)
 * [nginx-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnginx-base-linux-arm64)
 * [nodejs-24-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnodejs-24-base-linux-arm64)
@@ -152,7 +152,7 @@ removed once scanners agreed.
 * **OpenJDK**: 17.x with Maven 3.9.8 (from wolfi-base with openjdk-17 package)
 * **Wolfi Base**: Latest minimal Linux distribution
 * **FIPS 140-3 Base**: CMVP-validated OpenSSL FIPS Provider 3.1.2, certificate #4985, approved mode enforced ([details](./FIPS.md))
-* **FIPS Base**: CMVP-validated OpenSSL FIPS Provider 3.0.9, certificates #4282/#4811 - **retired: certificates sunset 2026-09-21, no longer built or patched** ([migration](./FIPS.md#migrating-from-fips-base-to-fips-140-3))
+* **FIPS Base**: CMVP-validated OpenSSL FIPS Provider 3.0.9, certificates #4282/#4811 - **retired late December 2026, no longer built or patched; certificates sunset 2026-09-21** ([migration](./FIPS.md#migrating-from-fips-base-to-fips-140-3))
 * **Nginx**: 1.29.x with headers-more module (custom build)
 
 ### Recommended Version Pinning
@@ -218,11 +218,11 @@ Two FIPS images have been published; only `fips-140-3` is still built. Both load
 | Module version | 3.1.2 | 3.0.9 |
 | Certificate sunset | 2030-03-10 | **2026-09-21** |
 | C library | glibc | musl |
-| Status | **Current** | **Retired 2026-09-21** |
+| Status | **Current** | **Retired December 2026** |
 
 **Use `fips-140-3` for new workloads.**
 
-`fips-base` is retired: both FIPS 140-2 certificates behind it reached their sunset date on **2026-09-21** and moved to the CMVP Historical list. Its Dockerfile has since been renamed to [`deprecated.Dockerfile.fips-base`](./deprecated.Dockerfile.fips-base), so it is no longer built; tags published before then stay pullable but no longer receive patches. See the [migration notes](./FIPS.md#migrating-from-fips-base-to-fips-140-3) - the libc change from musl to glibc is the part that needs attention.
+`fips-base` is retired: both FIPS 140-2 certificates behind it reached their sunset date on **2026-09-21** and moved to the CMVP Historical list. Images built after that date were not covered by an active FIPS 140-2 validation. `fips-base` was retired in late December 2026 (last release v1.1.163) and its Dockerfile renamed to [`deprecated.Dockerfile.fips-base`](./deprecated.Dockerfile.fips-base), so it is no longer built; previously published tags stay pullable but receive no further patches. See the [migration notes](./FIPS.md#migrating-from-fips-base-to-fips-140-3) - the libc change from musl to glibc is the part that needs attention.
 
 Neither image runs on an operational environment listed on its certificate, so both rely on user affirmation under CMVP Management Manual 7.9.2. They must not be described as "FIPS validated on Wolfi". [FIPS.md](./FIPS.md) sets out exactly what may and may not be claimed, how to verify approved mode yourself, and why only the FIPS provider is compiled from validated source.
 
