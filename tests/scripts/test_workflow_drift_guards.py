@@ -4,9 +4,11 @@ Each test reads a workflow file as plain text (CI has no PyYAML) and pins a
 behaviour that has regressed before:
 
 - publish-base-images.yml, generate-matrix, pull_request path of the "Set Tag
-  and Detect Image" step: the full changed-path list keeps deletions (a
-  deleted file an image still COPYs must reach the owners mapping), while the
-  Dockerfile pick skips them (a deleted Dockerfile cannot be built).
+  and Detect Image" step: the step's run script is extracted and executed
+  with bash against a throwaway git repository. A pull request that deletes
+  a file an image still COPYs must select that image (the deletion reaches
+  the owners mapping), while a pull request that deletes a Dockerfile must
+  not select it (a deleted Dockerfile cannot be built).
 - daily-scan-and-rebuild.yml: rebuild tags are annotated, and no rebuild
   cooldown (env knobs or dispatch inputs) has come back.
 - manual-build-trigger.yml: the retired force_all option has not come back.
@@ -23,10 +25,18 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import shutil
+# subprocess runs only git and bash, on fixed argv lists with no shell.
+import subprocess  # nosec B404
+import tempfile
 import textwrap
 import unittest
 
-WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+BUILD_INPUTS_SCRIPT = REPO_ROOT / "scripts" / "image-build-inputs.sh"
+SUBPROCESS_TIMEOUT = 60
+PR_REF = "refs/pull/1/merge"
 
 
 def workflow_path(env_var: str, filename: str) -> pathlib.Path:
@@ -120,33 +130,153 @@ def rebuild_tag_step(text: str) -> tuple[str, list[str]]:
     return "", []
 
 
+def hermetic_env() -> dict[str, str]:
+    """Environment for fixture git/bash runs, isolated from the caller's git.
+
+    Every inherited GIT_* variable is dropped (inside a git hook GIT_DIR or
+    GIT_INDEX_FILE would aim the fixture commands at the real repository), and
+    global/system git config is ignored so signing, hooks or templates from
+    the workstation cannot leak in.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
+def set_tag_script(text: str) -> str:
+    """The de-indented run script of the generate-matrix 'Set Tag' step."""
+    matching = [
+        block
+        for name, block in steps(text)
+        if name.startswith("Set Tag and Detect Image")
+    ]
+    if len(matching) != 1:
+        raise AssertionError(
+            f"expected one 'Set Tag and Detect Image' step, found {len(matching)}"
+        )
+    script = run_script(matching[0])
+    if not script.strip():
+        raise AssertionError("the 'Set Tag and Detect Image' step has no run: | block")
+    return script
+
+
+@unittest.skipUnless(
+    shutil.which("git") and shutil.which("bash"),
+    "git and bash are required to execute the workflow step",
+)
 class PublishWorkflowPullRequestDiffTest(unittest.TestCase):
-    def test_pr_changed_files_keep_deletions_and_dockerfile_pick_skips_them(self):
+    """Execute the PR branch of the 'Set Tag' step against a fixture repo.
+
+    Fixture (commit BASE): Dockerfile.alpha COPYs scripts/alpha-input.sh,
+    Dockerfile.beta COPYs nothing, plus the real scripts/image-build-inputs.sh
+    that the step calls for the owners mapping.
+    """
+
+    def setUp(self):
         text = read_workflow("PUBLISH_WORKFLOW_FILE", "publish-base-images.yml")
-        matching = [
-            block
-            for name, block in steps(text)
-            if name.startswith("Set Tag and Detect Image")
-        ]
-        self.assertEqual(len(matching), 1, "expected one 'Set Tag and Detect Image' step")
-        branch = code_lines("\n".join(pull_request_branch(run_script(matching[0]))))
-        self.assertTrue(branch, "no pull_request branch found in the step's run script")
+        self.script = set_tag_script(text)
+        self.env = hermetic_env()
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="set-tag-step-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.script_file = self.tmp / "set-tag-step.sh"
+        self.script_file.write_text(self.script, encoding="utf-8")
 
-        changed = [
-            line
-            for line in branch
-            if line.startswith("changed_files=") and "git diff" in line
-        ]
-        self.assertEqual(len(changed), 1, f"changed_files git diff lines: {changed}")
-        self.assertIn("git diff --name-only", changed[0])
-        # Deleted paths must still reach the owners mapping, so no filter here.
-        self.assertNotIn("--diff-filter", changed[0])
+    def git(self, repo: pathlib.Path, *args: str) -> str:
+        # Fixed git argv, no shell.
+        result = subprocess.run(  # nosec B603 B607
+            ["git", "-C", str(repo), *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode, 0, f"git {' '.join(args)} failed: {result.stderr}"
+        )
+        return result.stdout.strip()
 
-        # The first modified_dockerfile= assignment is the pick from the diff;
-        # later assignments are fallbacks from the owners mapping.
+    def make_repo(self, name: str) -> tuple[pathlib.Path, str]:
+        """Create the fixture repository and return (path, BASE sha)."""
+        repo = self.tmp / name
+        (repo / "scripts").mkdir(parents=True)
+        self.git(repo, "init", "-q")
+        self.git(repo, "config", "user.name", "Fixture")
+        self.git(repo, "config", "user.email", "fixture@example.invalid")
+        self.git(repo, "config", "commit.gpgsign", "false")
+        # copy2 keeps the tracked file's executable mode (100755), which the
+        # workflow step needs to call ./scripts/image-build-inputs.sh.
+        shutil.copy2(BUILD_INPUTS_SCRIPT, repo / "scripts" / "image-build-inputs.sh")
+        (repo / "scripts" / "alpha-input.sh").write_text(
+            "#!/bin/sh\necho alpha\n", encoding="utf-8"
+        )
+        (repo / "Dockerfile.alpha").write_text(
+            "FROM scratch\nCOPY scripts/alpha-input.sh /usr/local/bin/alpha-input.sh\n",
+            encoding="utf-8",
+        )
+        (repo / "Dockerfile.beta").write_text("FROM scratch\n", encoding="utf-8")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "BASE")
+        return repo, self.git(repo, "rev-parse", "HEAD")
+
+    def run_pr_step(self, delete_path: str) -> tuple[dict[str, str], str]:
+        """Delete one path in a HEAD commit, run the step, return its outputs."""
+        repo, base = self.make_repo(delete_path.replace("/", "_"))
+        self.git(repo, "rm", "-q", delete_path)
+        self.git(repo, "commit", "-q", "-m", f"delete {delete_path}")
+        head = self.git(repo, "rev-parse", "HEAD")
+        output_file = self.tmp / f"{delete_path.replace('/', '_')}.out"
+        output_file.write_text("", encoding="utf-8")
+        env = dict(self.env)
+        env.update(
+            {
+                "EVENT_NAME": "pull_request",
+                "GITHUB_REF_NAME_FULL": PR_REF,
+                "PR_BASE_SHA": base,
+                "HEAD_SHA": head,
+                "GITHUB_OUTPUT": str(output_file),
+            }
+        )
+        # Actions runs a run: block with no shell: key as `bash -e {0}`.
+        # Fixed bash argv, no shell.
+        result = subprocess.run(  # nosec B603 B607
+            ["bash", "-e", str(self.script_file)],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT,
+            check=False,
+        )
+        log = (
+            f"rc={result.returncode}\nstdout:\n{result.stdout}\n"
+            f"stderr:\n{result.stderr}\nGITHUB_OUTPUT:\n"
+            f"{output_file.read_text(encoding='utf-8')}"
+        )
+        self.assertEqual(result.returncode, 0, f"step failed\n{log}")
+        outputs = {}
+        for line in output_file.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            outputs[key] = value
+        return outputs, log
+
+    def test_pr_deleted_input_selects_owner_and_deleted_dockerfile_is_skipped(self):
+        # Case A: deleting a file an image still COPYs must build that image,
+        # so the broken COPY fails on the PR instead of after merge.
+        outputs, log = self.run_pr_step("scripts/alpha-input.sh")
+        self.assertEqual(outputs.get("dockerfile_found"), "true", log)
+        self.assertEqual(outputs.get("tag"), "release/alpha/v0.0.0-pr", log)
+
+        # Case B: a deleted Dockerfile cannot be built, so nothing is selected.
+        outputs, log = self.run_pr_step("Dockerfile.beta")
+        self.assertEqual(outputs.get("dockerfile_found"), "false", log)
+        self.assertEqual(outputs.get("tag"), PR_REF, log)
+
+        # Secondary text check: the Dockerfile pick filters deletions itself.
+        branch = code_lines("\n".join(pull_request_branch(self.script)))
         picked = [line for line in branch if line.startswith("modified_dockerfile=")]
         self.assertTrue(picked, "no modified_dockerfile= assignment found")
-        # A deleted Dockerfile can never be built, so it is never the pick.
         self.assertTrue(
             "git diff --name-only" in picked[0] and "--diff-filter=d" in picked[0],
             f"Dockerfile pick does not skip deletions: {picked[0]}",
@@ -198,6 +328,22 @@ class DailyScanWorkflowTest(unittest.TestCase):
                 following.strip().startswith("inputs:"),
                 "workflow_dispatch declares inputs",
             )
+
+    def test_scan_and_rebuild_runs_only_on_default_branch(self):
+        # The job pushes release/** tags with PAT_TOKEN; a dispatch from any
+        # other branch must not tag that branch's unreviewed commit.
+        lines = self.text.splitlines()
+        starts = [i for i, line in enumerate(lines) if line.rstrip() == "  scan_and_rebuild:"]
+        self.assertEqual(len(starts), 1, "expected one scan_and_rebuild job")
+        guard = None
+        for following in lines[starts[0] + 1 :]:
+            if following.strip() and indent_of(following) <= 2:
+                break
+            if indent_of(following) == 4 and following.strip().startswith("if:"):
+                guard = following.strip()
+                break
+        self.assertIsNotNone(guard, "scan_and_rebuild has no job-level if: guard")
+        self.assertIn("github.ref == 'refs/heads/main'", guard)
 
 
 class ManualBuildTriggerWorkflowTest(unittest.TestCase):

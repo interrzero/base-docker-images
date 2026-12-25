@@ -15,7 +15,10 @@ env:
   TRIGGER_SEVERITIES: "CRITICAL,HIGH,MEDIUM"
   # No rebuild cooldown: an image is re-tagged on the first run whose scan
   # selects it (vulnerabilities found and a newer base image available, or
-  # unreleased Dockerfile changes), so a CVE fix ships within one scan cycle.
+  # unreleased Dockerfile changes). A rebuild builds the same commit, so the
+  # base image stays at its pinned digest: fixes delivered as package
+  # upgrades ship within one scan cycle, while fixes that need a newer base
+  # image arrive with the Renovate digest update.
 
 # Least privilege by default: the workflow grants nothing, and the single job
 # below widens only what it needs. Without this the run inherits the
@@ -30,6 +33,10 @@ concurrency:
 
 jobs:
   scan_and_rebuild:
+    # Default branch only: this job pushes release/** tags with PAT_TOKEN, so a
+    # manual dispatch from any other branch must not tag (and publish) that
+    # branch's unreviewed commit. A dispatch from another branch is skipped.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write    # Needed to push new tags

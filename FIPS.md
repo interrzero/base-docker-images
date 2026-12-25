@@ -1,8 +1,9 @@
 # FIPS Base Images
 
-This repository publishes two FIPS images. Both load a CMVP-validated OpenSSL
-FIPS Provider in approved mode; they differ in which validation they are built
-against.
+This repository publishes one current FIPS image, `fips-140-3`. The older
+`fips-base` is retired (see below); its published tags remain pullable. Both
+load a CMVP-validated OpenSSL FIPS Provider in approved mode; they differ in
+which validation they are built against.
 
 | | `fips-140-3` | `fips-base` |
 |---|---|---|
@@ -11,11 +12,11 @@ against.
 | Module version | 3.1.2 | 3.0.9 |
 | Certificate sunset | 2030-03-10 | **2026-09-21** |
 | Base distribution | Wolfi (glibc) | Wolfi Alpine (musl) |
-| Status | **Current** | **Deprecated** |
+| Status | **Current** | **Retired (December 2026)** |
 
 **New workloads should use `fips-140-3`.**
 
-## Deprecation of `fips-base`
+## Retirement of `fips-base`
 
 The FIPS 140-2 certificates behind `fips-base` both reached their sunset date on
 **2026-09-21** and moved to the CMVP Historical list. CMVP's
