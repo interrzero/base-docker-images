@@ -819,8 +819,9 @@ jobs:
   #
   # The order is unchanged. publish_image pushes each architecture by digest,
   # with no tag. This job signs that digest, verifies the signature, attests it
-  # and only then moves the consumer tags onto it, so a visible tag is always
-  # signed. The signing steps are the ones that used to run inside
+  # and only then moves the consumer tags onto it, so every per-architecture
+  # consumer tag is signed. The multi-arch lists that create_multiarch_manifests
+  # builds afterwards are not signed (see README). The signing steps are the ones that used to run inside
   # publish_image, unchanged; only where their inputs come from differs.
   sign_and_attest:
     needs:
@@ -870,7 +871,8 @@ jobs:
       # image_exists, digest and tags of step id "handoff", which every
       # signing step below reads. scripts/read-signing-handoff.sh fails the
       # job on a missing, malformed or foreign value (bad digest, a tag
-      # outside this image's repository) before anything is signed or moved.
+      # outside this image's repository, or a tags line that is not exactly
+      # one Docker tag) before anything is signed or moved.
       # Pull requests cannot run this job (no id-token there); they run the
       # same script against a synthetic handoff in publish_image's rehearsal
       # step. The repository is lower-cased because docker/metadata-action
@@ -905,6 +907,23 @@ jobs:
           # if the two pins or installer SHAs drift apart.
           # renovate: datasource=github-releases depName=sigstore/cosign
           cosign-release: v3.1.7
+
+      # Same assertion as publish_image's PR smoke step: the cosign that signs
+      # must report exactly the pinned version (read from this workflow by
+      # scripts/check-cosign-pins.sh). The installer verifies the binary it
+      # downloads; this catches a different cosign earlier on PATH or a pin the
+      # installer did not honor, before anything is signed.
+      - name: Check installed cosign matches the pin
+        if: steps.handoff.outputs.image_exists != 'true'
+        run: |
+          set -euo pipefail
+          pin="$(./scripts/check-cosign-pins.sh .github/workflows/publish-base-images.yml)"
+          installed="$(cosign version 2>&1 | awk '/^GitVersion:/ {print $2}')"
+          if [ -z "${installed}" ] || [ "${installed#v}" != "${pin#v}" ]; then
+            echo "::error::installed cosign '${installed}' does not match the pin '${pin}'"
+            exit 1
+          fi
+          echo "OK: installed cosign ${installed} matches the pin"
 
       - name: Sign container image with cosign
         if: github.event_name == 'push' && github.ref_type == 'tag' && steps.handoff.outputs.image_exists != 'true'

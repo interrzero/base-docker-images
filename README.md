@@ -301,6 +301,17 @@ To trigger a rebuild of an image, for example to pick up the latest security pat
 
 Then, create a pull request with your change targeting the `main` branch. Once the pull request is merged, the "Update Image" workflow will be triggered, and a new version of the image will be built and published.
 
+### Re-run a Failed Signing Job
+
+On a release tag, `publish_image` builds, tests, scans and pushes each architecture by digest, and the separate `sign_and_attest` job then signs, verifies and attests that digest and moves the consumer tags. The signing handoff between them is kept for 7 days, so a failed `sign_and_attest` can be re-run on its own without rebuilding.
+
+That re-run does not rebuild or re-scan: it signs the digest whose scans ran when the build ran, and it moves `latest` to that digest. So re-run `sign_and_attest` alone only when both hold:
+
+*   the build ran less than 24 hours ago, and
+*   no newer release tag of that image has published since.
+
+Otherwise cut a new rebuild tag (see [Rebuild an Image Manually](#rebuild-an-image-manually)), so the image is rebuilt and scanned again before it is signed.
+
 ## Credits
 
 We would like to extend our sincere gratitude to **Chainguard** for their invaluable contribution to the open-source community. Their dedication to security and innovation has provided us with the hardened, minimal base images that are the foundation of this project.

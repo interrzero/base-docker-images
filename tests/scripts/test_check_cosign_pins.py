@@ -120,6 +120,31 @@ class CheckCosignPinsTest(unittest.TestCase):
             replace_nth(INSTALLER, self.text, 1, lambda m: m.group(1) + "0" * 40)
         )
 
+    def test_third_installer_ref_fails(self) -> None:
+        # A third cosign install (same SHA, no pin of its own) must not slip in.
+        line = re.search(r"^.*sigstore/cosign-installer@.*$", self.text, re.M).group(0)
+        self.assert_fails(self.text.replace(line, line + "\n" + line, 1))
+
+    def test_third_installer_with_quoted_uses_and_key_fails(self) -> None:
+        sha = INSTALLER.search(self.text).group(2)
+        extra = (
+            "      - name: Install cosign again\n"
+            "        \"uses\": \"sigstore/cosign-installer@%s\"\n"
+            "        with:\n"
+            "          \"cosign-release\": %s\n" % (sha, self.pin)
+        )
+        self.assert_fails(self.text + extra)
+
+    def test_third_installer_with_mixed_case_owner_fails(self) -> None:
+        sha = INSTALLER.search(self.text).group(2)
+        self.assert_fails(self.text + "      - uses: Sigstore/Cosign-Installer@%s\n" % sha)
+
+    def test_third_pin_with_mixed_case_key_fails(self) -> None:
+        self.assert_fails(self.text + "          Cosign-Release: %s\n" % self.pin)
+
+    def test_second_installer_ref_removed_fails(self) -> None:
+        self.assert_fails(replace_nth(INSTALLER, self.text, 1, lambda m: "sigstore/other@" + m.group(2)))
+
     def test_non_sha_installer_ref_fails(self) -> None:
         self.assert_fails(
             self.text.replace(

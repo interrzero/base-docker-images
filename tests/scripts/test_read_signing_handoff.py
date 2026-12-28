@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -131,6 +132,66 @@ class ReadSigningHandoffTest(unittest.TestCase):
     def test_foreign_repo_tag_fails(self) -> None:
         foreign = TAGS + "ghcr.io/other-org/other-repo/%s:latest\n" % IMAGE_NAME
         self.assert_fails(self.run_reader(DIGEST, foreign, "false"))
+
+    # The consumers word-split TAGS (`for tag in ${TAGS}`), so a tags line must be
+    # exactly one Docker tag: a space would carry a second, foreign tag past the
+    # prefix check, and a glob character could expand against the checkout.
+    def test_tag_line_with_embedded_space_fails(self) -> None:
+        smuggled = TAGS + PREFIX + "v1 ghcr.io/evil/other:latest\n"
+        self.assert_fails(self.run_reader(DIGEST, smuggled, "false"))
+
+    def test_tag_line_with_tab_fails(self) -> None:
+        self.assert_fails(self.run_reader(DIGEST, TAGS + PREFIX + "v1\tx\n", "false"))
+
+    def test_glob_tag_fails(self) -> None:
+        for bad in ("*", "v1?", "[ab]"):
+            with self.subTest(tag=bad):
+                self.output.write_text("")
+                self.assert_fails(self.run_reader(DIGEST, TAGS + PREFIX + bad, "false"))
+
+    def test_tag_with_carriage_return_fails(self) -> None:
+        self.assert_fails(self.run_reader(DIGEST, TAGS + PREFIX + "latest\r\n", "false"))
+
+    def test_tag_with_second_colon_or_digest_fails(self) -> None:
+        for bad in ("v1:extra", "v1@" + DIGEST):
+            with self.subTest(tag=bad):
+                self.output.write_text("")
+                self.assert_fails(self.run_reader(DIGEST, TAGS + PREFIX + bad, "false"))
+
+    def test_tag_leading_dot_or_dash_fails(self) -> None:
+        for bad in (".hidden", "-flag"):
+            with self.subTest(tag=bad):
+                self.output.write_text("")
+                self.assert_fails(self.run_reader(DIGEST, TAGS + PREFIX + bad, "false"))
+
+    def test_tag_length_boundary(self) -> None:
+        # Docker allows at most 128 characters in a tag.
+        ok = PREFIX + "a" * 128
+        result = self.run_reader(DIGEST, ok, "false")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.output.write_text("")
+        self.assert_fails(self.run_reader(DIGEST, PREFIX + "a" * 129, "false"))
+
+    def test_prefix_with_empty_tag_fails(self) -> None:
+        self.assert_fails(self.run_reader(DIGEST, TAGS + PREFIX, "false"))
+
+    def test_output_delimiter_is_random_per_run(self) -> None:
+        delimiters = []
+        for _ in range(2):
+            self.output.write_text("")
+            result = self.run_reader(DIGEST, TAGS, "false")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            m = re.search(r"^tags<<(SIGNING_HANDOFF_[0-9a-f]{32})$", self.output.read_text(), re.M)
+            self.assertIsNotNone(m)
+            delimiters.append(m.group(1))
+        self.assertNotEqual(delimiters[0], delimiters[1])
+
+    def test_tag_grammar_characters_pass(self) -> None:
+        tags = PREFIX + "3.14.1_rc-1\n" + PREFIX + "_x\n" + PREFIX + "V1\n"
+        result = self.run_reader(DIGEST, tags, "false")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = parse_github_output(self.output.read_text())
+        self.assertEqual(out["tags"], tags.rstrip("\n"))
 
     def test_tags_line_equal_to_eof_round_trips(self) -> None:
         tags = PREFIX + "1.0\nEOF\nSIGNING_HANDOFF_EOF\n" + PREFIX + "latest"

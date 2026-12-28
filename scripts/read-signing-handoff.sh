@@ -7,17 +7,24 @@
 #   three files: `digest`, `tags` and `image-exists`. The tag-only
 #   sign_and_attest job downloads it, and this script turns it into step
 #   outputs for the cosign signing, verification, attestation and tag steps.
-#   It validates every value first so a truncated or tampered handoff fails
-#   loudly instead of signing the wrong thing or moving a foreign tag:
+#   It validates every value first, so a malformed or tampered value fails
+#   loudly instead of signing a malformed digest or moving a tag outside this
+#   image's repository:
 #     - image-exists is exactly `true` or `false`;
 #     - digest is empty or matches ^sha256:[0-9a-f]{64}$ (always single line,
 #       so it cannot inject extra output lines);
 #     - when image-exists is `false` (the image must be signed): digest is
 #       non-empty, tags has at least one non-empty line, and every non-empty
 #       tags line starts with ${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}: and
-#       names a tag after the colon;
+#       is followed by exactly one Docker tag (^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$),
+#       so no line can smuggle a second tag past the check when the consumers
+#       word-split the tags;
 #     - when image-exists is `true` (already published, signing is skipped):
 #       digest may be empty and tags are not required or checked.
+#   Not checked: which tags are expected. The reader does not know the
+#   metadata-action tag set, so a tags file cut short at a line boundary (one
+#   of several tags missing) passes as long as each remaining line is valid;
+#   so does a tag cut mid-name that is still a valid tag. A cut digest fails.
 #   The multi-line `tags` output uses a random heredoc delimiter from
 #   `openssl rand -hex 16`, so no tags line (for example `EOF`) can end the
 #   value early or smuggle in another output.
@@ -74,6 +81,9 @@ for var in REGISTRY REPOSITORY IMAGE_NAME GITHUB_OUTPUT; do
 done
 
 digest_re='^sha256:[0-9a-f]{64}$'
+# Docker tag grammar: a word character first, then up to 127 of [A-Za-z0-9_.-].
+# No whitespace, colon, @ or glob characters can pass.
+tag_re='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
 prefix="${REGISTRY}/${REPOSITORY}/${IMAGE_NAME}:"
 
 fail=0
@@ -115,7 +125,16 @@ if [ "${image_exists}" = "false" ]; then
     tag_count=$((tag_count + 1))
     # Quoted "${prefix}" makes the case pattern a literal string, not a glob.
     case "${line}" in
-      "${prefix}"?*) ;;
+      "${prefix}"?*)
+        # The consumers word-split the tags (`for tag in ${TAGS}`), so what
+        # follows the prefix must be exactly one Docker tag: a space would
+        # carry a second, foreign tag past the prefix check, and a glob
+        # character could expand against the checkout.
+        tag="${line#"${prefix}"}"
+        if ! [[ ${tag} =~ ${tag_re} ]]; then
+          error "not a valid Docker tag after ${prefix}: ${line}"
+        fi
+        ;;
       *) error "tag outside ${prefix}<tag>: ${line}" ;;
     esac
   done < "${dir}/tags"

@@ -13,13 +13,16 @@
 #   Rules:
 #     - exactly 2 lines whose first token is the key `cosign-release:` (the
 #       match is anchored at line start after indentation, so the same text
-#       inside a sed or grep pattern in a run: block never counts);
+#       inside a sed or grep pattern in a run: block never counts; the key
+#       counts quoted or not and in any letter case);
 #     - each value, surrounding whitespace trimmed, matches
 #       ^v[0-9]+\.[0-9]+\.[0-9]+$ exactly (a quoted value, a trailing comment,
 #       a pre-release, a missing "v" or a ${{ }} expression all fail);
 #     - the two values are equal;
-#     - exactly 2 `uses: sigstore/cosign-installer@<ref>` lines, each ref a
-#       full 40-hex commit SHA, and the two refs equal.
+#     - exactly 2 `uses: sigstore/cosign-installer@<ref>` lines (key and value
+#       quoted or not, owner/repo in any letter case, since GitHub resolves
+#       them case-insensitively), each ref a full 40-hex lowercase commit SHA,
+#       and the two refs equal.
 #
 # Usage:
 #   scripts/check-cosign-pins.sh <workflow-file>
@@ -29,7 +32,7 @@
 #   $1  path to the workflow YAML file (read only).
 #
 # Outputs:
-#   stdout  on success, the shared pin (e.g. v3.1.5) and a newline, nothing else.
+#   stdout  on success, the shared pin (e.g. v3.1.7) and a newline, nothing else.
 #   stderr  on failure, one `::error::` line per problem (GitHub annotations).
 #
 # Exit codes:
@@ -58,12 +61,17 @@ if [ ! -f "${wf}" ] || [ ! -r "${wf}" ]; then
   exit 2
 fi
 
-# Key line: indentation, then the key as the first token on the line.
-pin_key_re='^[[:space:]]+cosign-release:'
+# Key line: indentation, then the key as the first token on the line, quoted
+# or not ("cosign-release": is the same YAML key). Group 1 is the raw value.
+pin_key_re="^[[:space:]]+[\"']?cosign-release[\"']?[[:space:]]*:(.*)\$"
 pin_value_re='^v[0-9]+\.[0-9]+\.[0-9]+$'
-# A step's `uses:` key, optionally on the `- ` line that opens the step.
-installer_re='^[[:space:]]+(-[[:space:]]+)?uses:[[:space:]]*sigstore/cosign-installer@'
+# A step's `uses:` key, optionally on the `- ` line that opens the step, key
+# and value quoted or not. Group 2 is the ref after "@" (no quotes, no comment).
+installer_re="^[[:space:]]+(-[[:space:]]+)?[\"']?uses[\"']?[[:space:]]*:[[:space:]]*[\"']?sigstore/cosign-installer@([^[:space:]\"']*)"
 sha_re='^[0-9a-f]{40}$'
+# Both keys are matched case-insensitively (nocasematch, scoped to the two
+# matches below): GitHub resolves an action's owner/repo without regard to
+# case, so Sigstore/Cosign-Installer is still a cosign install and must count.
 
 fail=0
 error() {
@@ -89,10 +97,27 @@ lineno=0
 while IFS= read -r line || [ -n "${line}" ]; do
   lineno=$((lineno + 1))
 
+  # Match both keys case-insensitively, then switch nocasematch off again so
+  # the value checks below (a lowercase-hex SHA, a lowercase "v") stay exact.
+  is_pin=0
+  is_installer=0
+  raw_value=""
+  ref=""
+  shopt -s nocasematch
   if [[ ${line} =~ ${pin_key_re} ]]; then
+    is_pin=1
+    raw_value="${BASH_REMATCH[1]}"
+  fi
+  if [[ ${line} =~ ${installer_re} ]]; then
+    is_installer=1
+    ref="${BASH_REMATCH[2]}"
+  fi
+  shopt -u nocasematch
+
+  if [ "${is_pin}" -eq 1 ]; then
     pin_count=$((pin_count + 1))
-    # Everything after the first "cosign-release:" is the raw value.
-    value="$(trim "${line#*cosign-release:}")"
+    # Everything after the key's colon is the raw value.
+    value="$(trim "${raw_value}")"
     if ! [[ ${value} =~ ${pin_value_re} ]]; then
       error "${wf}:${lineno}: cosign-release must be a bare vX.Y.Z literal, got: ${value}"
     elif [ -z "${first_pin}" ]; then
@@ -102,11 +127,10 @@ while IFS= read -r line || [ -n "${line}" ]; do
     fi
   fi
 
-  if [[ ${line} =~ ${installer_re} ]]; then
+  if [ "${is_installer}" -eq 1 ]; then
     installer_count=$((installer_count + 1))
-    # Ref is the text after "@" up to the first whitespace (drops "# vX" comments).
-    ref="${line#*sigstore/cosign-installer@}"
-    ref="${ref%%[[:space:]]*}"
+    # ref (captured above) stops at whitespace or a quote, so a "# vX" comment
+    # or the closing quote of a quoted value is never part of it.
     if ! [[ ${ref} =~ ${sha_re} ]]; then
       error "${wf}:${lineno}: sigstore/cosign-installer must be pinned to a 40-hex commit SHA, got: ${ref}"
     elif [ -z "${first_sha}" ]; then
