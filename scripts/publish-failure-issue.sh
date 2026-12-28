@@ -28,13 +28,17 @@
 #     directory) - warn on stderr and use the run id path.
 #
 # What the issue shows, from FINDINGS_FILE:
-#   title - the count of CVE/GHSA rows, by the same rule as the run id path.
+#   title - the count of DISTINCT CVE/GHSA ids among the finding rows (trivy's
+#     own "<timestamp><TAB>LEVEL<TAB>" log lines are not rows), by the same
+#     rule as the run id path. The count is never capped; the run id path's
+#     body lists at most 40 lines and marks the cut.
 #   body  - trivy's table as printed: the file's lines from the first line
 #     matching "Total: <n>" to the end of the file, in the file's order (no
 #     sorting, no de-duplication), so continuation rows that name further
 #     affected packages are kept. Over 60 lines, the first 60 are kept and the
 #     line "... truncated - see the run log" is added. A file with finding
-#     rows but no "Total:" line shows the rows themselves.
+#     rows but no "Total:" line shows the rows themselves (at most 40, with
+#     the same marker when more were cut).
 #   A readable file with no finding rows at all - no CVE or GHSA row; a
 #     "Total:" line alone is not one (an empty, truncated or killed scan, or
 #     one cut off right after its "Total:" line) - is titled "<image>: publish blocked - scanner output had no finding
@@ -55,25 +59,72 @@ set -euo pipefail
 # the input as binary, which drops finding rows from the count and the body.
 export LC_ALL=C
 
-# The scanner lines out of a log (stdin): CVE and GHSA rows and trivy's
-# "Total: N" lines. GitHub echoes run-block source into the log prefixed with
-# an escape sequence containing 36;1m; those lines are never taken as output.
-# Anchor on the ISO timestamp rather than a token count: a log line may carry
-# a job and step prefix before "<timestamp> ", and spaces inside that prefix
-# break any field-count assumption.
-extract_findings() {
-  grep -vF '36;1m' \
-    | grep -E 'CVE-[0-9]|GHSA-|Total: [0-9]' \
-    | sed -E 's/^.*[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' \
-    | grep -v '^[[:space:]]*#' \
-    | sort -u | head -40 || true
+# Strip GitHub's per-line prefix from a job log on stdin: everything up to and
+# including the FIRST "<ISO timestamp>Z " on the line. It anchors on the
+# timestamp rather than a token count, because a log line may carry a job and
+# step prefix before "<timestamp> " and spaces inside that prefix break any
+# field-count assumption. It takes the FIRST timestamp, not the last (a greedy
+# "^.*<timestamp> " did): a row's advisory title is third-party text and may
+# hold a timestamp of its own, and a greedy strip ate the row up to it, CVE id
+# included, so a real finding was reported as "no CVE findings". awk's match()
+# finds the leftmost match; intervals are spelled out for every awk build.
+strip_log_prefix() {
+  awk '{
+    if (match($0, /[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:.]+Z /))
+      $0 = substr($0, RSTART + RLENGTH)
+    print
+  }'
 }
 
-# How many finding rows (CVE or GHSA) are among extracted scanner lines on
-# stdin. A "Total:" line is not a finding row. Both the title count and the
-# FINDINGS_FILE "no finding rows" decision use this one rule.
+# Trivy's own log lines ("<ISO timestamp><TAB><LEVEL><TAB>message"). They can
+# name a CVE ("skipping CVE-..."), but they are not finding rows (issue #591).
+trivy_log_re="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9:]+)"$'\t'"(DEBUG|INFO|WARN|ERROR|FATAL)"$'\t'
+
+# The scanner lines out of a log or a findings file (stdin): CVE and GHSA rows
+# and trivy's "Total: N" lines, without trivy's own log lines, de-duplicated
+# and NOT capped (the count must see every row; see cap_lines for the body).
+# GitHub echoes run-block source into a job log prefixed with an escape
+# sequence containing 36;1m; those lines are never taken as output.
+#
+# $1 is "log" (a GitHub job log) or "file" (raw scanner output, FINDINGS_FILE).
+# Only a job log has the "<timestamp> " prefix GitHub puts on every line, so
+# only "log" strips it (strip_log_prefix): on raw scanner output a strip would
+# eat a row up to any ISO timestamp INSIDE it, CVE id included (issue #591).
+extract_findings() {
+  if [ "${1:-log}" = file ]; then
+    grep -vF '36;1m' \
+      | grep -E 'CVE-[0-9]|GHSA-|Total: [0-9]' \
+      | grep -vE "${trivy_log_re}" \
+      | grep -v '^[[:space:]]*#' \
+      | sort -u || true
+  else
+    grep -vF '36;1m' \
+      | grep -E 'CVE-[0-9]|GHSA-|Total: [0-9]' \
+      | strip_log_prefix \
+      | grep -vE "${trivy_log_re}" \
+      | grep -v '^[[:space:]]*#' \
+      | sort -u || true
+  fi
+}
+
+# The first 40 extracted lines for the issue body, plus a marker line when
+# more were cut, so a long list is never shown as if it were complete.
+cap_lines() {
+  awk -v max=40 '
+    { n++; if (n <= max) print; else if (n == max + 1) print "... truncated - see the run log" }
+  '
+}
+
+# How many findings are among extracted scanner lines on stdin: the number of
+# DISTINCT advisory ids (CVE-YYYY-N or GHSA-xxxx-xxxx-xxxx), so a GHSA row and
+# its advisory-URL continuation line, or a row repeated across architectures,
+# count once (issue #591). A "Total:" line names no id and is not a finding. A
+# title that names a further advisory id counts it: the id is all there is to
+# go on. Both the title count and the FINDINGS_FILE "no finding rows" decision
+# use this one rule.
 count_rows() {
-  grep -cE 'CVE-[0-9]|GHSA-' || true
+  { grep -oE 'CVE-[0-9]{4}-[0-9]+|GHSA(-[0-9a-z]{4}){3}' || true; } \
+    | sort -u | awk 'END { print NR }'
 }
 
 MODE="${1:?usage: publish-failure-issue.sh <open|close> <image> <run-url> [run-id]}"
@@ -143,7 +194,7 @@ case "$MODE" in
     if [ -n "$findings_file" ]; then
       # The caller's own scanner output: see "Where the findings come from"
       # and "What the issue shows". The count comes from the finding rows.
-      findings="$(extract_findings < "$findings_file")"
+      findings="$(extract_findings file < "$findings_file")"
       if [ "$(printf '%s\n' "$findings" | count_rows)" -gt 0 ]; then
         # trivy's table from its first "Total:" line on, as printed; the cap
         # is applied inside awk so no reader closes the pipe early. LC_ALL=C:
@@ -157,7 +208,7 @@ case "$MODE" in
           }
         ' "$findings_file")"
         # Finding rows but no "Total:" line: show the rows, not an empty block.
-        [ -n "$report" ] || report="$findings"
+        [ -n "$report" ] || report="$(printf '%s\n' "$findings" | cap_lines)"
       else
         no_rows=1
         echo "warning: FINDINGS_FILE ${findings_file} has no finding rows; the issue shows its last 20 lines" >&2
@@ -212,7 +263,7 @@ case "$MODE" in
         END { if (err) printf "%s", buf }
       ')"
 
-      findings="$(printf '%s\n' "$failed_steps" | extract_findings)"
+      findings="$(printf '%s\n' "$failed_steps" | extract_findings log)"
       # What a failing gate check said, for failures that are not CVEs: from
       # the first "##[error]" of each failed step until the runner's "Process
       # completed with exit code" line that closes it, so the detail printed
@@ -226,7 +277,8 @@ case "$MODE" in
                /##\[error\]/ { on = 1 }
                on' \
         | grep -vE '##\[(endgroup|end-action|start-action)' \
-        | sed -E 's/^.*[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //; s/^##\[error\]//' \
+        | strip_log_prefix \
+        | sed -E 's/^##\[error\]//' \
         | awk 'NF && !seen[$0]++' | head -40 || true)"
     fi
 
@@ -235,10 +287,11 @@ case "$MODE" in
     # image, a missing structure-test config - and titling those "blocked by 0
     # fixable MEDIUM+ findings" reads as nonsense and buries the real reason.
     # Observed for real: issue #468 said exactly that about a healthy image.
-    # Counted from the scanner lines only, before any gate message is added.
+    # Counted from the scanner lines only, before any gate message is added,
+    # and from ALL of them: the body below is capped, the count is not.
     count="$(printf '%s\n' "$findings" | count_rows)"
     if [ -z "$no_rows" ] && [ -z "$report" ]; then
-      report="$findings"
+      [ -z "$findings" ] || report="$(printf '%s\n' "$findings" | cap_lines)"
       [ -n "$report" ] || report="${gate_errors}"
       [ -n "$report" ] || report="(could not extract the finding table; see the run log)"
     fi

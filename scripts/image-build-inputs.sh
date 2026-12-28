@@ -27,7 +27,10 @@ shared_inputs() {
 trivy.yaml
 .trivyignore.yaml
 .github/workflows/publish-base-images.yml
+scripts/read-signing-handoff.sh
 SHARED
+  # read-signing-handoff.sh decides whether any image may be signed and its
+  # consumer tags moved, so a fix-forward to it alone must rebuild the fleet.
   # Gate scripts run against every built image before it is pushed, so a change
   # to one of them changes whether an image is publishable.
   find scripts -maxdepth 1 -name 'check-*.sh' 2>/dev/null | sort
