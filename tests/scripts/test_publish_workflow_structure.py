@@ -122,19 +122,23 @@ def parse_workflow(text: str) -> dict:
     top_permissions = None
     jobs_at = None
     for i, line in enumerate(lines):
-        if line.startswith("permissions:"):
-            top_permissions = parse_permissions(
-                line.split(":", 1)[1].strip(), block(lines, i, 0)
-            )
-        if line == "jobs:":
+        m = re.match(r"""^["']?permissions["']?:(.*)$""", line)
+        if m:
+            value, sub = m.group(1).strip(), block(lines, i, 0)
+            if value.startswith("{") and not value.endswith("}"):
+                value = " ".join([value] + [s.strip() for s in sub if s.strip()])
+                sub = []
+            top_permissions = parse_permissions(value, sub)
+        if re.match(r"""^["']?jobs["']?:\s*$""", line):
             jobs_at = i
             break
     jobs = {}
     if jobs_at is None:
         return {"permissions": top_permissions, "jobs": jobs}
     job_lines = block(lines, jobs_at, 0)
-    header = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$")
-    key_re = re.compile(r"^    ([A-Za-z0-9_-]+):\s*(.*)$")
+    # Job names and job keys quoted or not ("permissions": is the same key).
+    header = re.compile(r"""^  ["']?([A-Za-z0-9_-]+)["']?:\s*$""")
+    key_re = re.compile(r"""^    ["']?([A-Za-z0-9_-]+)["']?:\s*(.*)$""")
     names = [(i, header.match(l).group(1)) for i, l in enumerate(job_lines) if header.match(l)]
     for n, (start, name) in enumerate(names):
         end = names[n + 1][0] if n + 1 < len(names) else len(job_lines)
@@ -159,6 +163,10 @@ def parse_workflow(text: str) -> dict:
                 else:
                     job["needs"] = [s.strip()[1:].strip() for s in sub if s.strip().startswith("-")]
             elif key == "permissions":
+                # A flow map may open on the key line and close lines later.
+                if value.startswith("{") and not value.endswith("}"):
+                    value = " ".join([value] + [s.strip() for s in sub if s.strip()])
+                    sub = []
                 job["permissions"] = parse_permissions(value, sub)
             elif key == "steps":
                 job["steps"] = parse_steps(sub)
@@ -251,7 +259,8 @@ def step_fields(step: dict) -> dict:
             text, ind = line.lstrip(" ")[2:], key_indent
         else:
             text, ind = line.strip(), indent_of(line)
-        m = re.match(r"^([A-Za-z0-9_-]+):(.*)$", text)
+        # Keys quoted or not: "continue-on-error": true is the same key.
+        m = re.match(r"""^["']?([A-Za-z0-9_-]+)["']?\s*:(.*)$""", text)
         if m and ind == key_indent:
             fields[m.group(1)] = unquote(m.group(2))
     return fields
@@ -313,6 +322,31 @@ class ParserSelfTest(unittest.TestCase):
         self.assertEqual(held_signing_permissions(job, None), ["id-token"])
         empty = parse_workflow("jobs:\n  a:\n    permissions: {}\n")["jobs"]["a"]
         self.assertEqual(held_signing_permissions(empty, None), [])
+
+    def test_quoted_job_level_permissions_key_is_held(self) -> None:
+        sample = "jobs:\n  a:\n    \"permissions\":\n      id-token: write\n"
+        job = parse_workflow(sample)["jobs"]["a"]
+        self.assertEqual(held_signing_permissions(job, None), ["id-token"])
+
+    def test_multi_line_flow_permissions_are_parsed(self) -> None:
+        sample = "jobs:\n  a:\n    permissions: { contents: read,\n      id-token: write }\n"
+        job = parse_workflow(sample)["jobs"]["a"]
+        self.assertEqual(held_signing_permissions(job, None), ["id-token"])
+        top = parse_workflow("permissions: {\n  id-token: write }\njobs:\n  a:\n    steps:\n")
+        self.assertEqual(top["permissions"].get("id-token"), "write")
+
+    def test_a_quoted_job_name_is_its_own_job(self) -> None:
+        sample = ("jobs:\n  first:\n    permissions:\n      contents: read\n"
+                  "  \"a\":\n    permissions:\n      id-token: write\n")
+        wf = parse_workflow(sample)
+        self.assertEqual(sorted(wf["jobs"]), ["a", "first"])
+        self.assertEqual(held_signing_permissions(wf["jobs"]["first"], None), [])
+
+    def test_quoted_step_keys_are_seen(self) -> None:
+        step = {"text": "      - name: x\n        \"continue-on-error\": true\n        'if': always()\n"}
+        fields = step_fields(step)
+        self.assertEqual(fields.get("continue-on-error"), "true")
+        self.assertEqual(fields.get("if"), "always()")
 
     def test_top_level_or_is_not_tag_only(self) -> None:
         cond = ("github.event_name == 'pull_request' || github.actor != '' && "
@@ -417,6 +451,19 @@ class PublishWorkflowStructureTest(unittest.TestCase):
             self.assertIn("steps.handoff.outputs.image_exists != 'true'", cond, name)
             conditions.add(cond)
         self.assertEqual(len(conditions), 1, "all four steps must run on the same condition")
+
+    def test_no_signing_gate_step_continues_on_error(self) -> None:
+        # Every step of sign_and_attest (the pin check, the handoff reader, the
+        # sign chain) and the PR-side gate steps of publish_image must fail the
+        # job when they fail; continue-on-error would make them advisory.
+        gates = [("sign_and_attest", s) for s in self.job("sign_and_attest")["steps"]]
+        for name in ("Record the signing handoff", "Smoke-test pinned cosign",
+                     "Rehearse the signing handoff reader"):
+            gates.append(("publish_image", find_step(self.job("publish_image")["steps"], name)[1]))
+        for job, step in gates:
+            self.assertIsNotNone(step, job)
+            fields = step_fields(step)
+            self.assertNotIn("continue-on-error", fields, "%s: %s" % (job, fields.get("name")))
 
     # --- The writer -> artifact -> reader contract of the tag path.
     def test_handoff_artifact_names_and_paths_pair_up(self) -> None:

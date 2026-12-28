@@ -37,7 +37,8 @@
 #     sorting, no de-duplication), so continuation rows that name further
 #     affected packages are kept. Over 60 lines, the first 60 are kept and the
 #     line "... truncated - see the run log" is added. A file with finding
-#     rows but no "Total:" line shows the rows themselves.
+#     rows but no "Total:" line shows the rows themselves (at most 40, with
+#     the same marker when more were cut).
 #   A readable file with no finding rows at all - no CVE or GHSA row; a
 #     "Total:" line alone is not one (an empty, truncated or killed scan, or
 #     one cut off right after its "Total:" line) - is titled "<image>: publish blocked - scanner output had no finding
@@ -58,6 +59,23 @@ set -euo pipefail
 # the input as binary, which drops finding rows from the count and the body.
 export LC_ALL=C
 
+# Strip GitHub's per-line prefix from a job log on stdin: everything up to and
+# including the FIRST "<ISO timestamp>Z " on the line. It anchors on the
+# timestamp rather than a token count, because a log line may carry a job and
+# step prefix before "<timestamp> " and spaces inside that prefix break any
+# field-count assumption. It takes the FIRST timestamp, not the last (a greedy
+# "^.*<timestamp> " did): a row's advisory title is third-party text and may
+# hold a timestamp of its own, and a greedy strip ate the row up to it, CVE id
+# included, so a real finding was reported as "no CVE findings". awk's match()
+# finds the leftmost match; intervals are spelled out for every awk build.
+strip_log_prefix() {
+  awk '{
+    if (match($0, /[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:.]+Z /))
+      $0 = substr($0, RSTART + RLENGTH)
+    print
+  }'
+}
+
 # Trivy's own log lines ("<ISO timestamp><TAB><LEVEL><TAB>message"). They can
 # name a CVE ("skipping CVE-..."), but they are not finding rows (issue #591).
 trivy_log_re="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9:]+)"$'\t'"(DEBUG|INFO|WARN|ERROR|FATAL)"$'\t'
@@ -70,11 +88,8 @@ trivy_log_re="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9:]+)"$'\t'"(DEBUG|I
 #
 # $1 is "log" (a GitHub job log) or "file" (raw scanner output, FINDINGS_FILE).
 # Only a job log has the "<timestamp> " prefix GitHub puts on every line, so
-# only "log" strips it: on raw scanner output that strip would eat a row up to
-# any ISO timestamp INSIDE it, CVE id included (issue #591). The strip anchors
-# on the ISO timestamp rather than a token count: a log line may carry a job
-# and step prefix before "<timestamp> ", and spaces inside that prefix break
-# any field-count assumption.
+# only "log" strips it (strip_log_prefix): on raw scanner output a strip would
+# eat a row up to any ISO timestamp INSIDE it, CVE id included (issue #591).
 extract_findings() {
   if [ "${1:-log}" = file ]; then
     grep -vF '36;1m' \
@@ -85,7 +100,7 @@ extract_findings() {
   else
     grep -vF '36;1m' \
       | grep -E 'CVE-[0-9]|GHSA-|Total: [0-9]' \
-      | sed -E 's/^.*[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' \
+      | strip_log_prefix \
       | grep -vE "${trivy_log_re}" \
       | grep -v '^[[:space:]]*#' \
       | sort -u || true
@@ -262,7 +277,8 @@ case "$MODE" in
                /##\[error\]/ { on = 1 }
                on' \
         | grep -vE '##\[(endgroup|end-action|start-action)' \
-        | sed -E 's/^.*[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //; s/^##\[error\]//' \
+        | strip_log_prefix \
+        | sed -E 's/^##\[error\]//' \
         | awk 'NF && !seen[$0]++' | head -40 || true)"
     fi
 

@@ -617,9 +617,14 @@ class PublishFailureIssueTest(unittest.TestCase):
     # Issue #591 (1b): trivy's own log lines are not findings, even when they
     # name a CVE.
     def test_a_trivy_log_line_naming_a_cve_is_not_a_finding(self):
-        for level in ("DEBUG", "INFO", "WARN", "ERROR"):
-            with self.subTest(level=level):
-                content = "2026-12-17T00:00:00Z\t%s\tskipping CVE-2026-1234 for now\n" % level
+        shapes = [("2026-12-17T00:00:00Z", level)
+                  for level in ("DEBUG", "INFO", "WARN", "ERROR", "FATAL")]
+        # Fractional seconds and a numeric UTC offset are trivy log lines too.
+        shapes += [("2026-12-17T00:00:00.123Z", "WARN"),
+                   ("2026-12-17T00:00:00+09:00", "WARN")]
+        for stamp, level in shapes:
+            with self.subTest(stamp=stamp, level=level):
+                content = "%s\t%s\tskipping CVE-2026-1234 for now\n" % (stamp, level)
                 title, _ = self.open_issue(
                     run_id=None, findings_file=self.findings_file(content)
                 )
@@ -664,7 +669,72 @@ class PublishFailureIssueTest(unittest.TestCase):
         self.assertEqual(
             title, "nginx-base: publish blocked by 45 fixable MEDIUM+ finding(s)"
         )
-        self.assertIn("... truncated - see the run log", body)
+        # The body lists exactly 40 extracted lines, then the marker.
+        shown = fenced(body)
+        self.assertEqual(len(shown), 41, shown)
+        self.assertEqual(shown[-1], "... truncated - see the run log")
+
+    def test_a_file_without_a_total_line_is_capped_but_fully_counted(self):
+        rows = [
+            "| pkg%02d | CVE-2026-%05d | HIGH | fixed | 1 | 2 | t |" % (i, 30000 + i)
+            for i in range(45)
+        ]
+        title, body = self.open_issue(
+            run_id=None, findings_file=self.findings_file("\n".join(rows) + "\n")
+        )
+        self.assertEqual(
+            title, "nginx-base: publish blocked by 45 fixable MEDIUM+ finding(s)"
+        )
+        self.assertEqual(fenced(body), sorted(rows)[:40] + ["... truncated - see the run log"])
+
+    def test_ghsa_ids_sharing_a_first_segment_count_separately(self):
+        content = (
+            "Total: 2 (MEDIUM: 2, HIGH: 0, CRITICAL: 0)\n\n"
+            "| a | GHSA-2x3c-4v5b-6n7m | MEDIUM | fixed | 1 | 2 | t |\n"
+            "| b | GHSA-2x3c-9999-wwww | MEDIUM | fixed | 1 | 2 | t |\n"
+        )
+        title, _ = self.open_issue(run_id=None, findings_file=self.findings_file(content))
+        self.assertEqual(
+            title, "nginx-base: publish blocked by 2 fixable MEDIUM+ finding(s)"
+        )
+
+    # Review of #591, F1: on the run id path only the FIRST timestamp on a line
+    # is GitHub's prefix. A timestamp inside a row (third-party advisory text)
+    # must not make the strip eat the row, CVE id included.
+    def test_a_timestamp_inside_a_job_log_row_keeps_its_cve(self):
+        log = TRIVY_FAILURE.replace(
+            "| golang: crypto/x509 |",
+            "| published 2026-12-01T00:00:00Z upstream |",
+        )
+        self.failed_run(log)
+        title, body = self.open_issue()
+        self.assertEqual(
+            title, "nginx-base: publish blocked by 1 fixable MEDIUM+ finding(s)"
+        )
+        self.assertIn("CVE-2026-111943", body)
+
+    def test_a_gate_error_keeps_text_before_an_inner_timestamp(self):
+        log = GATE_FAILURE.replace(
+            "      setuptools-84.0.0.dist-info",
+            "      setuptools-84.0.0.dist-info built 2026-01-01T00:00:00Z here",
+        )
+        self.failed_run(log)
+        _, body = self.open_issue()
+        self.assertIn("setuptools-84.0.0.dist-info built 2026-01-01T00:00:00Z here", body)
+
+    def test_a_trivy_log_line_with_an_inner_timestamp_is_not_a_finding(self):
+        log = TRIVY_FAILURE.replace(
+            "2026-10-21T15:04:52.8607307Z Total: 1",
+            "2026-10-21T15:04:52.8600002Z 2026-10-21T15:04:52Z\tWARN\tseen "
+            "2026-12-01T00:00:00Z again CVE-2099-7778\n"
+            "2026-10-21T15:04:52.8607307Z Total: 1",
+        )
+        self.failed_run(log)
+        title, body = self.open_issue()
+        self.assertEqual(
+            title, "nginx-base: publish blocked by 1 fixable MEDIUM+ finding(s)"
+        )
+        self.assertNotIn("CVE-2099-7778", body)
 
     def test_a_trivy_log_line_in_a_failed_step_is_not_a_finding(self):
         log = TRIVY_FAILURE.replace(

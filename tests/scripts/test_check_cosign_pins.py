@@ -140,7 +140,49 @@ class CheckCosignPinsTest(unittest.TestCase):
         self.assert_fails(self.text + "      - uses: Sigstore/Cosign-Installer@%s\n" % sha)
 
     def test_third_pin_with_mixed_case_key_fails(self) -> None:
-        self.assert_fails(self.text + "          Cosign-Release: %s\n" % self.pin)
+        # A step of its own: a line merely indented under the last step's
+        # one-line run: would continue that command, not be a key.
+        extra = "      - name: extra\n        with:\n          Cosign-Release: %s\n" % self.pin
+        self.assert_fails(self.text + extra)
+
+    # Final review DV-2: a third install in any YAML shape counts, not only in
+    # block style. Each shape below is valid YAML that actionlint accepts.
+    def test_third_installer_as_a_flow_mapping_fails(self) -> None:
+        sha = INSTALLER.search(self.text).group(2)
+        extra = ("      - { name: again, uses: sigstore/cosign-installer@%s,"
+                 " with: { cosign-release: v2.4.0 } }\n" % sha)
+        self.assert_fails(self.text + extra)
+
+    def test_third_installer_as_a_folded_scalar_fails(self) -> None:
+        sha = INSTALLER.search(self.text).group(2)
+        extra = ("      - name: again\n        uses: >-\n"
+                 "          sigstore/cosign-installer@%s\n" % sha)
+        self.assert_fails(self.text + extra)
+
+    def test_third_installer_behind_a_yaml_tag_fails(self) -> None:
+        sha = INSTALLER.search(self.text).group(2)
+        self.assert_fails(self.text + "      - uses: !!str sigstore/cosign-installer@%s\n" % sha)
+
+    def test_installer_text_in_a_run_block_or_comment_is_not_counted(self) -> None:
+        sha = INSTALLER.search(self.text).group(2)
+        extra = (
+            "      # sigstore/cosign-installer@%s and cosign-release: v1.2.3 in a comment\n"
+            "      - name: mention\n        run: |\n"
+            "          echo sigstore/cosign-installer@%s\n"
+            "          echo cosign-release: v1.2.3\n" % (sha, sha)
+        )
+        result = run_script(self.write(self.text + extra))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, self.pin + "\n")
+
+    # Final review DV-1: keys match in any letter case, values do not.
+    def test_uppercase_installer_sha_fails(self) -> None:
+        # Both refs, so the "two refs differ" rule cannot be what fails it:
+        # only the lowercase-hex rule can.
+        self.assert_fails(INSTALLER.sub(lambda m: m.group(1) + m.group(2).upper(), self.text))
+
+    def test_uppercase_v_in_both_pins_fails(self) -> None:
+        self.assert_fails(self.set_both("V" + self.pin[1:]))
 
     def test_second_installer_ref_removed_fails(self) -> None:
         self.assert_fails(replace_nth(INSTALLER, self.text, 1, lambda m: "sigstore/other@" + m.group(2)))

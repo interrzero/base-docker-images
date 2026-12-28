@@ -692,7 +692,7 @@ jobs:
       # What this does NOT cover: keyless image signing (Fulcio certificate,
       # GitHub OIDC token, Rekor transparency log) and the identity-based
       # `cosign verify` of an image. Those need id-token and run only on
-      # release tags, in sign_and_attest; after merge a canary tag covers them.
+      # release tags, in sign_and_attest; the publish run after merge covers them.
       - name: Smoke-test pinned cosign (sign and verify a blob)
         if: github.event_name == 'pull_request'
         env:
@@ -702,7 +702,7 @@ jobs:
           cosign version
           pin="$(./scripts/check-cosign-pins.sh .github/workflows/publish-base-images.yml)"
           installed="$(cosign version 2>&1 | awk '/^GitVersion:/ {print $2}')"
-          # Release binaries print "v3.1.5", some distro builds "3.1.5": compare
+          # Release binaries print "vX.Y.Z", some distro builds "X.Y.Z": compare
           # without the leading v so only a real version mismatch fails.
           if [ -z "${installed}" ] || [ "${installed#v}" != "${pin#v}" ]; then
             echo "::error::installed cosign '${installed}' does not match the pin '${pin}'"
@@ -910,9 +910,11 @@ jobs:
 
       # Same assertion as publish_image's PR smoke step: the cosign that signs
       # must report exactly the pinned version (read from this workflow by
-      # scripts/check-cosign-pins.sh). The installer verifies the binary it
-      # downloads; this catches a different cosign earlier on PATH or a pin the
-      # installer did not honor, before anything is signed.
+      # scripts/check-cosign-pins.sh). The pinned installer checks the binary it
+      # downloads (a pinned SHA-256 of its bootstrap cosign, which then verifies
+      # the requested release's signature); this step catches a different
+      # cosign earlier on PATH or a pin the installer did not honor, before
+      # anything is signed.
       - name: Check installed cosign matches the pin
         if: steps.handoff.outputs.image_exists != 'true'
         run: |
