@@ -31,9 +31,11 @@ jobs:
   # The publish job also fails on a missing config, but only once a release tag
   # has been cut and the image has already built - up to an hour on the emulated
   # arm64 leg. This catches the same mistake on the pull request that introduces
-  # it. The PR path in generate-matrix builds a single image (the changed
-  # Dockerfile, or one image that owns a changed build input), so it cannot
-  # see a gap anywhere else in the fleet; this job checks every image every time.
+  # it. The PR path in generate-matrix builds only the images the PR changes
+  # (every changed Dockerfile or structure test config, every image that
+  # COPYs a changed file, or one stand-in image for a changed shared input),
+  # so it cannot see a gap anywhere else in the fleet; this job checks every
+  # image every time.
   validate-structure-test-coverage:
     runs-on: ubuntu-latest
     permissions:
@@ -128,6 +130,10 @@ jobs:
       image-base-name: ${{ steps.context.outputs.image-base-name }}
       is_deprecated: ${{ steps.image_deprecation_check.outputs.is_deprecated }}
       tag: ${{ steps.set-tag.outputs.tag }}
+      # JSON list of release tags, one publish_image matrix leg per entry. On a
+      # pull request: one release/<image>/v0.0.0-pr per selected image (empty
+      # list when nothing builds). On a push: exactly [github.ref], as before.
+      tags: ${{ steps.set-tag.outputs.tags }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
@@ -151,72 +157,53 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           if [ "$EVENT_NAME" == "pull_request" ]; then
-            # All changed paths, deletions included: a deleted file that an
-            # image still COPYs must still map to that image below, so its
-            # build fails on the PR instead of after merge. --no-renames lists
-            # a renamed file's old path too (rename detection would show only
-            # the new one), matching what create-release-tag sees after merge.
-            changed_files=$(git diff --name-only --no-renames "$PR_BASE_SHA" "$HEAD_SHA")
-            # Only the first changed Dockerfile builds: this job emits a single
-            # tag/image-base-name that every downstream job consumes. Deleted
-            # Dockerfiles (--diff-filter=d) are skipped: they cannot be built.
-            modified_dockerfile=$(git diff --name-only --diff-filter=d "$PR_BASE_SHA" "$HEAD_SHA" | grep "^Dockerfile\\." | head -n 1)
-            # No Dockerfile changed: map every changed path to the images that
-            # depend on it with scripts/image-build-inputs.sh owners (the same
-            # mapping create-release-tag uses; a shared input owns every image).
-            # Composite actions and create-release-tag.yml also own every image.
-            # Other workflow files are not build inputs. From the union of
-            # owners build fips-140-3 when present (it compiles OpenSSL and
-            # fetches sources through the egress allowlists, the riskiest
-            # build), else the first owner. No owner at all builds nothing.
-            # owners prints nothing and exits 0 for an unowned path, so any
-            # non-zero exit is a real error and fails the step (bash -e).
-            if [ -z "$modified_dockerfile" ]; then
-              owning_images=""
-              while IFS= read -r path; do
-                [ -n "$path" ] || continue
-                case "$path" in
-                  .github/actions/*|.github/workflows/create-release-tag.yml)
-                    path_owners=$(find . -maxdepth 1 -name 'Dockerfile.*' ! -name 'deprecated.Dockerfile.*' | sed 's#^\./Dockerfile\.##' | sort) ;;
-                  *)
-                    path_owners=$(./scripts/image-build-inputs.sh owners "$path") ;;
-                esac
-                if [ -n "$path_owners" ]; then
-                  echo "Build input $path is owned by: ${path_owners//$'\n'/ }"
-                  owning_images=$(printf '%s\n%s\n' "$owning_images" "$path_owners")
-                fi
-              done <<< "$changed_files"
-              owning_images=$(awk 'NF && !seen[$0]++' <<< "$owning_images")
-              if grep -qxF -- 'fips-140-3' <<< "$owning_images"; then
-                modified_dockerfile="Dockerfile.fips-140-3"
-              elif [ -n "$owning_images" ]; then
-                modified_dockerfile="Dockerfile.$(head -n 1 <<< "$owning_images")"
-              fi
-              if [ -n "$modified_dockerfile" ]; then
-                echo "No Dockerfile changed; build inputs changed, building ${modified_dockerfile#Dockerfile.}"
-              fi
-            fi
-            if [ -n "$modified_dockerfile" ]; then
-              detected_image="${modified_dockerfile#Dockerfile.}"
-              if [[ "$detected_image" == "go-base" || "$detected_image" == "nodejs-base" || "$detected_image" == "python-base" ]]; then
-                echo "PR modifies a deprecated image ($detected_image). Halting build for this image."
-                echo "dockerfile_found=false" >> "$GITHUB_OUTPUT"
-                echo "tag=$GITHUB_REF_NAME_FULL" >> "$GITHUB_OUTPUT"
-              else
-                detected_tag="release/${detected_image}/v0.0.0-pr"
-                echo "dockerfile_found=true" >> "$GITHUB_OUTPUT"
-                echo "tag=$detected_tag" >> "$GITHUB_OUTPUT"
-                echo "Detected image from PR: $detected_image, using tag: $detected_tag"
-              fi
+            # Every image the PR changes builds, tests and scans as its own
+            # publish_image matrix leg. A Renovate digest PR changes several
+            # Dockerfiles and automerges, so building only the first one let
+            # the others merge untested. The rules (direct Dockerfile/config
+            # changes, every image that COPYs a changed file, the single-image
+            # shared-input fallback, retired images, name validation) live in
+            # scripts/select-pr-images.sh with tests in
+            # tests/scripts/test_select_pr_images.py.
+            # All changed paths go in, deletions included: a deleted file that
+            # an image still COPYs selects that image, so its build fails on
+            # the PR instead of after merge; a deleted Dockerfile selects
+            # nothing, because it cannot be built.
+            # --no-renames: with rename detection on, a renamed COPYed input
+            # is listed only under its new name, which no image owns, so the
+            # images still COPYing the old name would not build and their
+            # break would merge green. Listing both names selects them, and
+            # matches what create-release-tag sees after merge.
+            selected=$(git diff --name-only --no-renames "$PR_BASE_SHA" "$HEAD_SHA" | bash ./scripts/select-pr-images.sh)
+            if [ -n "$selected" ]; then
+              # jq builds the JSON, so no file name is spliced into it by hand.
+              tags=$(jq -Rnc '[inputs | select(length > 0) | "release/\(.)/v0.0.0-pr"]' <<< "$selected")
+              first_tag=$(jq -r '.[0]' <<< "$tags")
+              # "tag" keeps naming one image for the single-image outputs; the
+              # PR builds come from "tags".
+              {
+                echo "dockerfile_found=true"
+                echo "tag=$first_tag"
+                echo "tags=$tags"
+              } >> "$GITHUB_OUTPUT"
+              echo "Images to build in this PR: ${selected//$'\n'/ }"
             else
-              echo "dockerfile_found=false" >> "$GITHUB_OUTPUT"
-              echo "tag=$GITHUB_REF_NAME_FULL" >> "$GITHUB_OUTPUT"
-              echo "No Dockerfile changes detected in PR, will exit early"
+              {
+                echo "dockerfile_found=false"
+                echo "tag=$GITHUB_REF_NAME_FULL"
+                echo "tags=[]"
+              } >> "$GITHUB_OUTPUT"
+              echo "No image changes detected in PR, will exit early"
             fi
           else
-            echo "dockerfile_found=true" >> "$GITHUB_OUTPUT"
-            echo "tag=$GITHUB_REF_NAME_FULL" >> "$GITHUB_OUTPUT"
+            tags=$(jq -nc --arg tag "$GITHUB_REF_NAME_FULL" '[$tag]')
+            {
+              echo "dockerfile_found=true"
+              echo "tag=$GITHUB_REF_NAME_FULL"
+              echo "tags=$tags"
+            } >> "$GITHUB_OUTPUT"
           fi
 
       - name: Parse image context
@@ -241,7 +228,9 @@ jobs:
 
   publish_image:
     needs: generate-matrix
-    if: needs.generate-matrix.outputs.is_deprecated != 'true'
+    # tags is "[]" on a pull request that changes no image; fromJSON of an
+    # empty list would fail the run, so the job is skipped instead.
+    if: needs.generate-matrix.outputs.is_deprecated != 'true' && needs.generate-matrix.outputs.tags != '[]'
     # Each architecture builds on a runner of its own architecture. Emulating
     # arm64 on an amd64 runner was costing far more than it looked: measured
     # across recent publishes, the arm64 leg took 3621s for fips-base and 4161s
@@ -258,13 +247,20 @@ jobs:
       minor-tag: ${{ steps.context.outputs.minor-tag }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG: ${{ needs.generate-matrix.outputs.tag }}
+      # One release tag per leg. A push or release tag has exactly one entry
+      # (github.ref, as before); a pull request has one per changed image.
+      TAG: ${{ matrix.tag }}
     strategy:
-      # Independent legs. One architecture failing must not cancel the other
-      # and hide its logs; nothing publishes until both have passed anyway,
-      # because the manifest is composed from both digests.
+      # Independent legs. One architecture or image failing must not cancel
+      # the others and hide their logs; nothing publishes until both
+      # architectures have passed anyway, because the manifest is composed
+      # from both digests.
       fail-fast: false
       matrix:
+        tag: ${{ fromJSON(needs.generate-matrix.outputs.tags) }}
+        # platform is a real dimension so every image builds on both
+        # architectures; include only attaches the runner to each platform.
+        platform: [linux/amd64, linux/arm64]
         include:
           - platform: linux/amd64
             runner: ubuntu-latest
@@ -303,7 +299,7 @@ jobs:
       - name: Check if Dockerfile exists
         id: file_check
         env:
-          IMAGE_BASE_NAME: ${{ needs.generate-matrix.outputs.image-base-name }}
+          IMAGE_BASE_NAME: ${{ steps.context.outputs.image-base-name }}
         run: |
           dockerfile_path="Dockerfile.${IMAGE_BASE_NAME}"
           if [ -f "$dockerfile_path" ]; then
@@ -315,7 +311,7 @@ jobs:
       - name: Exit early if Dockerfile does not exist
         if: steps.file_check.outputs.dockerfile_exists != 'true'
         env:
-          IMAGE_BASE_NAME: ${{ needs.generate-matrix.outputs.image-base-name }}
+          IMAGE_BASE_NAME: ${{ steps.context.outputs.image-base-name }}
         run: |
           echo "Dockerfile for ${IMAGE_BASE_NAME} does not exist. Halting build."
           exit 0
@@ -325,7 +321,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
-          IMAGE_BASE_NAME: ${{ needs.generate-matrix.outputs.image-base-name }}
+          IMAGE_BASE_NAME: ${{ steps.context.outputs.image-base-name }}
         run: |
           if [[ "$EVENT_NAME" != "push" || "$REF_TYPE" != "tag" ]]; then
             echo "dockerfile_changed=true" >> "$GITHUB_OUTPUT"
@@ -443,7 +439,7 @@ jobs:
             type=raw,value=test,enable=${{ github.event_name == 'pull_request' }}
           labels: |
             org.opencontainers.image.title=${{ steps.context.outputs.image-name }}
-            org.opencontainers.image.description=Hardened base image for ${{ needs.generate-matrix.outputs.image-base-name }}
+            org.opencontainers.image.description=Hardened base image for ${{ steps.context.outputs.image-base-name }}
             org.opencontainers.image.vendor=InterruptZero.io
             org.opencontainers.image.version=${{ steps.context.outputs.version-no-build }}
 
@@ -452,7 +448,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           pull: true
-          file: Dockerfile.${{ needs.generate-matrix.outputs.image-base-name }}
+          file: Dockerfile.${{ steps.context.outputs.image-base-name }}
           platforms: ${{ matrix.platform }}
           load: true
           push: false
@@ -460,11 +456,11 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false
           sbom: false
-          cache-from: type=gha,scope=${{ github.repository }}-${{ needs.generate-matrix.outputs.image-base-name }}
+          cache-from: type=gha,scope=${{ github.repository }}-${{ steps.context.outputs.image-base-name }}
           # ignore-error: cache export is an optimisation, not a correctness gate.
           # GHA cache eviction under the ~10GB repo budget surfaces as
           # "error writing layer blob: not_found" and must not fail a release build.
-          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.repository }}-${{ needs.generate-matrix.outputs.image-base-name }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.repository }}-${{ steps.context.outputs.image-base-name }}
 
       - name: Set test image reference
         id: test_image
@@ -523,7 +519,7 @@ jobs:
 
       - name: Run Container Structure Tests for ${{ matrix.platform }}
         env:
-          IMAGE_BASE_NAME: ${{ needs.generate-matrix.outputs.image-base-name }}
+          IMAGE_BASE_NAME: ${{ steps.context.outputs.image-base-name }}
           IMAGE_REF: ${{ steps.test_image.outputs.image_ref }}
           PLATFORM: ${{ matrix.platform }}
         run: |
@@ -648,12 +644,12 @@ jobs:
         if: github.event_name == 'push' && github.ref_type == 'tag' && steps.image_exists.outputs.image_exists != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          file: Dockerfile.${{ needs.generate-matrix.outputs.image-base-name }}
+          file: Dockerfile.${{ steps.context.outputs.image-base-name }}
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
-          cache-from: type=gha,scope=${{ github.repository }}-${{ needs.generate-matrix.outputs.image-base-name }}
+          cache-from: type=gha,scope=${{ github.repository }}-${{ steps.context.outputs.image-base-name }}
           # Pushed by digest with NO tags. The consumer-facing tags are applied
           # further down, only after signing and verification have succeeded, so
           # a signing failure can never leave "latest" pointing at an unsigned
@@ -684,8 +680,12 @@ jobs:
       # publishing every image after merge. Ephemeral key, no secrets, no
       # id-token. The signing config lists no CA, Rekor or TSA services (the
       # cosign v3 way to sign with a key and no transparency log), so verify
-      # must skip the tlog and prints cosign's expected "insecure" warning.
-      # A tampered copy must fail verification, so the check is not a no-op.
+      # must skip the tlog and prints cosign's expected "insecure" warning;
+      # that one warning is allowed, and any other stderr line or any stdout
+      # output of the key, sign and verify calls (a deprecation, a new
+      # warning) fails the step.
+      # A tampered copy must fail verification, and for the signature reason,
+      # so the check is not a no-op.
       # The installed binary must report exactly the pinned version (read from
       # this workflow by scripts/check-cosign-pins.sh, so no third pin here).
       #
@@ -716,24 +716,105 @@ jobs:
           config="${RUNNER_TEMP}/cosign-smoke-signing-config.json"
           printf '%s %s\n' "${IMAGE_NAME}" "${GITHUB_SHA}" > "${blob}"
           printf '%s\n' '{"mediaType":"application/vnd.dev.sigstore.signingconfig.v0.2+json","caUrls":[],"oidcUrls":[],"rekorTlogUrls":[],"rekorTlogConfig":{"selector":"ANY"},"tsaUrls":[],"tsaConfig":{"selector":"ANY"}}' > "${config}"
-          cosign generate-key-pair --output-key-prefix "${key}"
-          cosign sign-blob --yes --key "${key}.key" --signing-config "${config}" \
+          out="${RUNNER_TEMP}/cosign-smoke.stdout"
+          err="${RUNNER_TEMP}/cosign-smoke.stderr"
+          # For generate-key-pair, sign-blob and verify-blob, cosign v3.1.7
+          # writes all of its output to stderr, "Verified OK" included, and
+          # nothing to stdout; it prints paths exactly as passed (measured for
+          # every call below; `cosign version` above prints to stdout and is
+          # only read for the pin). Each call runs with both
+          # streams captured and shown, and the step fails on any stdout
+          # output and on any stderr line outside the exact set cosign v3.1.7
+          # was measured to print for that command. A new deprecation or
+          # warning (as --insecure-ignore-tlog became in 3.1.7) then turns the
+          # PR red instead of sitting unread in a green log; a cosign bump
+          # that changes this text is reviewed here, on its own PR.
+          # Usage: cosign_run <cosign args...>; sets cosign_rc, never exits on it.
+          cosign_run() {
+            cosign_rc=0
+            cosign "$@" > "${out}" 2> "${err}" || cosign_rc=$?
+            cat "${out}"
+            cat "${err}" >&2
+            if [ -s "${out}" ]; then
+              # A newline first: stdout may not end with one, and the runner
+              # reads ::error:: only at the start of a line.
+              echo
+              echo "::error::cosign $1 printed to stdout (measured empty in v3.1.7)"
+              exit 1
+            fi
+          }
+          # Usage: only_lines <label> <allowed stderr lines, one per line>
+          # Whole lines, fixed strings (-x -F), compared as bytes (-a,
+          # LC_ALL=C): a NUL or invalid UTF-8 byte must not make grep call the
+          # file binary and print nothing. grep -v exits 0 when a line outside
+          # the list exists, 1 when none does, and 2 or more on an error, which
+          # fails the step instead of reading as "nothing unexpected".
+          only_lines() {
+            local grc=0 bad
+            bad="$(LC_ALL=C grep -a -v -x -F -e "$2" "${err}")" || grc=$?
+            if [ "${grc}" -eq 0 ]; then
+              echo "::error::unexpected cosign $1 output: ${bad}"
+              exit 1
+            elif [ "${grc}" -ne 1 ]; then
+              echo "::error::grep failed (rc ${grc}) while checking cosign $1 output"
+              exit 1
+            fi
+          }
+          # Usage: cosign_strict <allowed stderr lines> <cosign args...>
+          # A call that must exit 0 and print only the allowed lines.
+          cosign_strict() {
+            local allowed="$1"
+            shift
+            cosign_run "$@"
+            if [ "${cosign_rc}" -ne 0 ]; then
+              echo "::error::cosign $1 exited ${cosign_rc}"
+              exit 1
+            fi
+            only_lines "$1" "${allowed}"
+          }
+          tlog_warning='WARNING: Skipping tlog verification is an insecure practice that lacks transparency and auditability verification for the blob.'
+          cosign_strict "$(printf '%s\n' "Private key written to ${key}.key" "Public key written to ${key}.pub")" \
+            generate-key-pair --output-key-prefix "${key}"
+          cosign_strict "$(printf '%s\n' "Using payload from: ${blob}" 'Signing artifact...' "Wrote bundle to file ${blob}.bundle")" \
+            sign-blob --yes --key "${key}.key" --signing-config "${config}" \
             --bundle "${blob}.bundle" "${blob}"
-          cosign verify-blob --key "${key}.pub" --insecure-ignore-tlog=true \
+          # --rekor-threshold=0: the signature is deliberately not in a
+          # transparency log (see above). cosign prints one fixed WARNING for
+          # that, the only non-deprecated way to verify such a bundle in 3.1.7
+          # (--private-infrastructure silences it but is itself deprecated).
+          cosign_strict "$(printf '%s\n' "${tlog_warning}" 'Verified OK')" \
+            verify-blob --key "${key}.pub" --rekor-threshold=0 \
             --bundle "${blob}.bundle" "${blob}"
+          if ! LC_ALL=C grep -q -a -x -F -e 'Verified OK' "${err}"; then
+            echo "::error::cosign verify-blob exited 0 without printing Verified OK"
+            exit 1
+          fi
           printf 'tampered\n' >> "${blob}"
-          if cosign verify-blob --key "${key}.pub" --insecure-ignore-tlog=true \
-            --bundle "${blob}.bundle" "${blob}" 2>/dev/null; then
+          echo "cosign output for the tampered blob (a failure is expected here):"
+          cosign_run verify-blob --key "${key}.pub" --rekor-threshold=0 \
+            --bundle "${blob}.bundle" "${blob}"
+          if [ "${cosign_rc}" -eq 0 ]; then
             echo "::error::cosign verified a tampered blob"
             exit 1
           fi
+          # It must fail because the signature does not match, not for an
+          # unrelated error (a missing bundle, a bad flag) that would make
+          # this check pass without testing anything: the measured error
+          # line must be there, and nothing beyond the measured lines.
+          reason='failed to verify signature: could not verify message: invalid signature when validating ASN.1 encoded signature'
+          if ! LC_ALL=C grep -q -a -x -F -e "Error: ${reason}" "${err}"; then
+            echo "::error::cosign rejected the tampered blob for an unexpected reason"
+            exit 1
+          fi
+          only_lines "verify-blob (tampered blob)" \
+            "$(printf '%s\n' "${tlog_warning}" "Error: ${reason}" "error during command execution: ${reason}")"
           echo "OK: pinned cosign signs, verifies, and rejects a tampered blob"
 
       - name: Extract language versions
         id: extract_versions
         uses: ./.github/actions/extract-versions
         with:
-          image-base-name: ${{ needs.generate-matrix.outputs.image-base-name }}
+          image-base-name: ${{ steps.context.outputs.image-base-name }}
           image-tag: ${{ steps.test_image.outputs.image_ref }}
           platform: ${{ matrix.platform }}
           platform-suffix: ${{ steps.context.outputs.platform-suffix }}
@@ -843,6 +924,11 @@ jobs:
       packages: write      # push signatures and attestations, move tags on GHCR
       id-token: write      # OIDC token for keyless cosign signing
       attestations: write  # write the SLSA provenance attestation
+      # The attestation step also records where the attested image is stored
+      # (create-storage-record, on by default in actions/attest). Without this
+      # scope every leg logged "Failed to create storage record ... check that
+      # the artifact-metadata:write permission has been included".
+      artifact-metadata: write
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1

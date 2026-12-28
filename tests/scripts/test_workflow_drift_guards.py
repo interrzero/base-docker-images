@@ -8,10 +8,14 @@ behaviour that has regressed before:
   with bash against a throwaway git repository. A pull request that deletes
   a file an image still COPYs must select that image (the deletion reaches
   the owners mapping), while a pull request that deletes a Dockerfile must
-  not select it (a deleted Dockerfile cannot be built).
+  not select it (a deleted Dockerfile cannot be built). A PR that changes
+  two Dockerfiles emits one tag per image, a failed git diff fails the step
+  (never "nothing to build"), and a push emits exactly the pushed ref.
 - daily-scan-and-rebuild.yml: rebuild tags are annotated, and no rebuild
   cooldown (env knobs or dispatch inputs) has come back.
 - manual-build-trigger.yml: the retired force_all option has not come back.
+- every workflow and composite action: each repository script it names
+  (scripts/<name>.sh|py|js) exists, so deleting a gate script fails here.
 
 Each workflow path can be overridden with an environment variable so the
 tests can be pointed at another copy of the file:
@@ -35,6 +39,9 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 BUILD_INPUTS_SCRIPT = REPO_ROOT / "scripts" / "image-build-inputs.sh"
+# The PR step pipes the changed paths into this selector (it calls the
+# build-inputs script above), so the fixture repository needs both.
+SELECT_SCRIPT = REPO_ROOT / "scripts" / "select-pr-images.sh"
 SUBPROCESS_TIMEOUT = 60
 PR_REF = "refs/pull/1/merge"
 
@@ -208,6 +215,7 @@ class PublishWorkflowPullRequestDiffTest(unittest.TestCase):
         # copy2 keeps the tracked file's executable mode (100755), which the
         # workflow step needs to call ./scripts/image-build-inputs.sh.
         shutil.copy2(BUILD_INPUTS_SCRIPT, repo / "scripts" / "image-build-inputs.sh")
+        shutil.copy2(SELECT_SCRIPT, repo / "scripts" / "select-pr-images.sh")
         (repo / "scripts" / "alpha-input.sh").write_text(
             "#!/bin/sh\necho alpha\n", encoding="utf-8"
         )
@@ -220,26 +228,26 @@ class PublishWorkflowPullRequestDiffTest(unittest.TestCase):
         self.git(repo, "commit", "-q", "-m", "BASE")
         return repo, self.git(repo, "rev-parse", "HEAD")
 
-    def run_pr_step(
-        self, delete_path: str, rename_to: str = ""
-    ) -> tuple[dict[str, str], str]:
-        """Delete (or rename) one path in a HEAD commit, run the step, return its outputs."""
-        label = (delete_path + "-" + rename_to).replace("/", "_")
-        repo, base = self.make_repo(label)
-        if rename_to:
-            self.git(repo, "mv", delete_path, rename_to)
-            self.git(repo, "commit", "-q", "-m", f"rename {delete_path}")
-        else:
-            self.git(repo, "rm", "-q", delete_path)
-            self.git(repo, "commit", "-q", "-m", f"delete {delete_path}")
-        head = self.git(repo, "rev-parse", "HEAD")
-        output_file = self.tmp / f"{label}.out"
+    def run_step(
+        self,
+        repo: pathlib.Path,
+        base: str,
+        head: str,
+        event: str = "pull_request",
+        ref: str = PR_REF,
+    ) -> tuple[int, dict[str, str], str]:
+        """Run the step in `repo` as `event` on `ref`; return (rc, outputs, log).
+
+        The exit code is returned, not asserted, so a test can require the
+        step to fail.
+        """
+        output_file = self.tmp / f"{repo.name}-{event}.out"
         output_file.write_text("", encoding="utf-8")
         env = dict(self.env)
         env.update(
             {
-                "EVENT_NAME": "pull_request",
-                "GITHUB_REF_NAME_FULL": PR_REF,
+                "EVENT_NAME": event,
+                "GITHUB_REF_NAME_FULL": ref,
                 "PR_BASE_SHA": base,
                 "HEAD_SHA": head,
                 "GITHUB_OUTPUT": str(output_file),
@@ -256,29 +264,89 @@ class PublishWorkflowPullRequestDiffTest(unittest.TestCase):
             timeout=SUBPROCESS_TIMEOUT,
             check=False,
         )
+        written = output_file.read_text(encoding="utf-8")
         log = (
             f"rc={result.returncode}\nstdout:\n{result.stdout}\n"
-            f"stderr:\n{result.stderr}\nGITHUB_OUTPUT:\n"
-            f"{output_file.read_text(encoding='utf-8')}"
+            f"stderr:\n{result.stderr}\nGITHUB_OUTPUT:\n{written}"
         )
-        self.assertEqual(result.returncode, 0, f"step failed\n{log}")
         outputs = {}
-        for line in output_file.read_text(encoding="utf-8").splitlines():
+        for line in written.splitlines():
             key, _, value = line.partition("=")
             outputs[key] = value
+        return result.returncode, outputs, log
+
+    def run_pr_step(
+        self, delete_path: str, rename_to: str = ""
+    ) -> tuple[dict[str, str], str]:
+        """Delete (or rename) one path in a HEAD commit, run the step, return its outputs."""
+        label = (delete_path + "-" + rename_to).replace("/", "_")
+        repo, base = self.make_repo(label)
+        if rename_to:
+            self.git(repo, "mv", delete_path, rename_to)
+            self.git(repo, "commit", "-q", "-m", f"rename {delete_path}")
+        else:
+            self.git(repo, "rm", "-q", delete_path)
+            self.git(repo, "commit", "-q", "-m", f"delete {delete_path}")
+        head = self.git(repo, "rev-parse", "HEAD")
+        rc, outputs, log = self.run_step(repo, base, head)
+        self.assertEqual(rc, 0, f"step failed\n{log}")
         return outputs, log
+
+    def test_push_emits_exactly_the_pushed_ref(self):
+        # The tag path: a push of a release tag builds exactly that tag, as a
+        # one-entry tags list (one publish_image leg per platform).
+        repo, base = self.make_repo("push")
+        ref = "refs/tags/release/alpha/v1.2.3"
+        rc, outputs, log = self.run_step(repo, "", base, event="push", ref=ref)
+        self.assertEqual(rc, 0, f"step failed\n{log}")
+        self.assertEqual(
+            outputs,
+            {"dockerfile_found": "true", "tag": ref, "tags": f'["{ref}"]'},
+            log,
+        )
+
+    def test_pr_changing_two_dockerfiles_emits_one_tag_per_image(self):
+        # Every image a PR changes builds as its own leg (a Renovate digest PR
+        # changes several Dockerfiles); "tag" names the first for the
+        # single-image outputs.
+        repo, base = self.make_repo("two-images")
+        for name in ("Dockerfile.alpha", "Dockerfile.beta"):
+            with open(repo / name, "a", encoding="utf-8") as handle:
+                handle.write("LABEL touched=1\n")
+        self.git(repo, "commit", "-q", "-am", "touch both images")
+        head = self.git(repo, "rev-parse", "HEAD")
+        rc, outputs, log = self.run_step(repo, base, head)
+        self.assertEqual(rc, 0, f"step failed\n{log}")
+        self.assertEqual(
+            outputs.get("tags"),
+            '["release/alpha/v0.0.0-pr","release/beta/v0.0.0-pr"]',
+            log,
+        )
+        self.assertEqual(outputs.get("tag"), "release/alpha/v0.0.0-pr", log)
+        self.assertEqual(outputs.get("dockerfile_found"), "true", log)
+
+    def test_pr_failing_git_diff_fails_the_step(self):
+        # Without pipefail a failed git diff feeds the selector nothing and
+        # reads as "no image changed": tags=[] and a green, empty PR run.
+        repo, base = self.make_repo("bad-base")
+        rc, outputs, log = self.run_step(repo, "0" * 40, base)
+        self.assertNotEqual(rc, 0, f"a failed git diff read as nothing to build\n{log}")
+        self.assertNotIn("tags", outputs, log)
 
     def test_pr_deleted_input_selects_owner_and_deleted_dockerfile_is_skipped(self):
         # Case A: deleting a file an image still COPYs must build that image,
         # so the broken COPY fails on the PR instead of after merge.
+        # "tags" is the publish_image matrix: one leg per entry, "[]" skips it.
         outputs, log = self.run_pr_step("scripts/alpha-input.sh")
         self.assertEqual(outputs.get("dockerfile_found"), "true", log)
         self.assertEqual(outputs.get("tag"), "release/alpha/v0.0.0-pr", log)
+        self.assertEqual(outputs.get("tags"), '["release/alpha/v0.0.0-pr"]', log)
 
         # Case B: a deleted Dockerfile cannot be built, so nothing is selected.
         outputs, log = self.run_pr_step("Dockerfile.beta")
         self.assertEqual(outputs.get("dockerfile_found"), "false", log)
         self.assertEqual(outputs.get("tag"), PR_REF, log)
+        self.assertEqual(outputs.get("tags"), "[]", log)
 
         # Case C: renaming a file an image still COPYs must build that image
         # too (rename detection would list only the new path, which no image
@@ -286,21 +354,25 @@ class PublishWorkflowPullRequestDiffTest(unittest.TestCase):
         outputs, log = self.run_pr_step("scripts/alpha-input.sh", "scripts/alpha-moved.sh")
         self.assertEqual(outputs.get("dockerfile_found"), "true", log)
         self.assertEqual(outputs.get("tag"), "release/alpha/v0.0.0-pr", log)
+        self.assertEqual(outputs.get("tags"), '["release/alpha/v0.0.0-pr"]', log)
 
         # Case D: retiring a Dockerfile by renaming it to deprecated.* (as
         # fips-base was) selects nothing.
         outputs, log = self.run_pr_step("Dockerfile.beta", "deprecated.Dockerfile.beta")
         self.assertEqual(outputs.get("dockerfile_found"), "false", log)
         self.assertEqual(outputs.get("tag"), PR_REF, log)
+        self.assertEqual(outputs.get("tags"), "[]", log)
 
-        # Secondary text check: the Dockerfile pick filters deletions itself.
+        # Secondary text check: the selection is scripts/select-pr-images.sh
+        # fed with EVERY changed path - deletions included (no --diff-filter)
+        # and old names of renames (--no-renames). The selector itself skips a
+        # Dockerfile that no longer exists (test_select_pr_images.py,
+        # test_deleted_dockerfile_selects_nothing); cases A-D above prove it.
         branch = code_lines("\n".join(pull_request_branch(self.script)))
-        picked = [line for line in branch if line.startswith("modified_dockerfile=")]
-        self.assertTrue(picked, "no modified_dockerfile= assignment found")
-        self.assertTrue(
-            "git diff --name-only" in picked[0] and "--diff-filter=d" in picked[0],
-            f"Dockerfile pick does not skip deletions: {picked[0]}",
-        )
+        picked = [line for line in branch if "select-pr-images.sh" in line]
+        self.assertTrue(picked, "no select-pr-images.sh call in the PR branch")
+        self.assertIn("git diff --name-only --no-renames", picked[0])
+        self.assertNotIn("--diff-filter", picked[0])
 
 
 class DailyScanWorkflowTest(unittest.TestCase):
@@ -396,6 +468,92 @@ class ManualBuildTriggerWorkflowTest(unittest.TestCase):
     def test_force_all_is_gone(self):
         text = read_workflow("MANUAL_TRIGGER_WORKFLOW_FILE", "manual-build-trigger.yml")
         self.assertFalse("force_all" in text, "force_all still present")
+
+
+# A repository script named by a workflow or composite action: scripts/x.sh,
+# ./scripts/x.sh or scripts/sub/x.sh, not tests/scripts/... (the lookbehind
+# rejects a preceding path character).
+SCRIPT_REFERENCE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(?:\./)?(scripts/[A-Za-z0-9._/-]+\.(?:sh|py|js))\b"
+)
+# The checkout root spelled as a variable or expression is the same as "./".
+WORKSPACE_PREFIX = re.compile(
+    r"(?:\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\}|\$\{\{\s*github\.workspace\s*\}\})/"
+)
+
+
+def script_references(line: str) -> list[str]:
+    """Repository script paths (scripts/...) that one workflow line names."""
+    return SCRIPT_REFERENCE.findall(WORKSPACE_PREFIX.sub("./", line))
+
+
+class ScriptReferenceScanSelfTest(unittest.TestCase):
+    """The reference scan finds every form a workflow uses to call a script."""
+
+    def test_forms_that_name_a_repository_script(self):
+        cases = {
+            "run: ./scripts/a.sh": ["scripts/a.sh"],
+            "run: bash ./scripts/a.sh x": ["scripts/a.sh"],
+            'run: "scripts/a.py"': ["scripts/a.py"],
+            "run: node scripts/a.js": ["scripts/a.js"],
+            'x="$GITHUB_WORKSPACE/scripts/a.sh"': ["scripts/a.sh"],
+            'x="${GITHUB_WORKSPACE}/scripts/a.sh"': ["scripts/a.sh"],
+            "run: ${{ github.workspace }}/scripts/a.sh": ["scripts/a.sh"],
+            "run: ./scripts/sub/a.sh": ["scripts/sub/a.sh"],
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(script_references(line), expected)
+
+    def test_forms_that_do_not(self):
+        for line in (
+            "run: python3 -m unittest discover -s tests/scripts -v",
+            "run: ./tests/scripts/t.py",
+            "run: ./other/scripts/a.sh",
+            "run: ./scripts/*.sh",
+            "run: cat scripts/a.json",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(script_references(line), [])
+
+
+class WorkflowScriptReferencesTest(unittest.TestCase):
+    """Every repository script a workflow or composite action calls exists.
+
+    The shared-input list (scripts/image-build-inputs.sh) is read from disk,
+    so a PR that deletes a gate script such as scripts/check-apk-sbom-disk.sh
+    without editing the workflow selects no image and cuts no tag: it would
+    merge green and the next publish of every image would fail at the
+    missing script. This check turns that deletion red on the PR's own unit
+    test job instead, with no image build needed.
+    """
+
+    def test_every_referenced_script_exists(self):
+        files = sorted(WORKFLOWS.glob("*.yml")) + sorted(
+            (REPO_ROOT / ".github" / "actions").glob("*/action.yml")
+        )
+        self.assertTrue(files, "no workflow or action files found")
+        referenced = {}
+        for path in files:
+            for number, line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), start=1
+            ):
+                if line.strip().startswith("#"):
+                    continue
+                for name in script_references(line):
+                    referenced.setdefault(name, []).append(
+                        f"{path.relative_to(REPO_ROOT)}:{number}"
+                    )
+        # The gate scripts the publish workflow runs must be among them, so a
+        # regex that silently stopped matching cannot pass this test.
+        for gate in ("scripts/check-apk-sbom-disk.sh", "scripts/check-cosign-pins.sh"):
+            self.assertIn(gate, referenced, "the reference scan found no " + gate)
+        missing = sorted(
+            f"{name} (named at {', '.join(where)})"
+            for name, where in referenced.items()
+            if not (REPO_ROOT / name).is_file()
+        )
+        self.assertEqual(missing, [], "workflows call scripts that do not exist")
 
 
 if __name__ == "__main__":
