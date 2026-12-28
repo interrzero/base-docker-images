@@ -10,7 +10,7 @@
 | **manual-build-trigger** | GitHub UI dispatch | Manually trigger builds for specific or all images |
 | **auto-approve-renovate** | Renovate PR opened | Approves Renovate PRs with the workflow's github.token as github-actions[bot]; that does not satisfy main's code-owner review, so the owner approves/merges Renovate PRs (`platformAutomerge` waits for that) |
 
-PR builds (publish-base-images): a changed `Dockerfile.*` builds that image; otherwise each changed path is mapped to its owning images with `scripts/image-build-inputs.sh owners` (composite actions and create-release-tag.yml own all images), and `fips-140-3` builds if it is an owner, else the first owner; no owner builds nothing.
+PR builds (publish-base-images): `scripts/select-pr-images.sh` picks every image the PR changes, and each builds, tests and scans on both architectures as its own `publish_image` matrix leg: every image whose `Dockerfile.*` or `tests/container-structure/<image>.yaml` changed, plus every image that COPYs a changed file (`scripts/image-build-inputs.sh owners`); a deleted Dockerfile selects nothing. Only when none of those match, a change to a shared input, a composite action or create-release-tag.yml (each owns all images) builds one stand-in: `fips-140-3` if it is an owner, else the first owner; no owner builds nothing.
 
 ## Flow Diagram
 
@@ -63,12 +63,12 @@ FLOW 2: BUILD & PUBLISH (on release tag push)
   |  | +- Parse tag -> image name    |                                      |
   |  | +- Check deprecated images    |                                      |
   |  | +- Output: image-base-name,   |                                      |
-  |  |    is_deprecated, tag          |                                      |
+  |  |    is_deprecated, tag, tags   |                                      |
   |  +---------------+---------------+                                      |
-  |                   | (if NOT deprecated)                                 |
+  |                   | (if NOT deprecated and tags not empty)              |
   |                   v                                                     |
   |  +------------------------------------------------------+              |
-  |  | publish_image [matrix: linux/amd64, linux/arm64]      |              |
+  |  | publish_image [matrix: tag x platform]                |              |
   |  |                                                       |              |
   |  |  +- Parse image context (composite action)            |              |
   |  |  +- Check Dockerfile exists                           |              |

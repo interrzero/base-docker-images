@@ -5,13 +5,14 @@
  * npm ships a full node_modules tree of its dependencies inside the package.
  * Scanners read those package.json files as an inventory of installed software,
  * so a vendored copy that has fallen behind surfaces as an image vulnerability
- * even though npm itself is current. Verified here: npm 12.1.0, the newest
- * Wolfi ships, still vendors brace-expansion 5.0.10 and ip-address 10.5.1,
- * while 5.0.11 and 10.7.1 carrying the fixes are published on the registry.
+ * even though npm itself is current. Measured on npm 12.1.0, then the newest
+ * Wolfi shipped: it vendored brace-expansion 5.0.10 and ip-address 10.5.1,
+ * while 5.0.11 and 10.7.1 carrying the fixes were published on the registry.
+ * A later npm that vendors copies at or above the floors makes this script a
+ * no-op; it stays as the guard for the next npm that regresses.
  *
- * Upgrading npm does not help - npm chooses what it vendors, and the Wolfi
- * package is already at its newest. Deleting the copies is not an option
- * either: npm imports them at runtime.
+ * Upgrading npm does not help - npm chooses what it vendors. Deleting the
+ * copies is not an option either: npm imports them at runtime.
  *
  * WHY A NAMED LIST AND NOT A SWEEP
  * --------------------------------
@@ -31,13 +32,29 @@
  * The version installed is the newest satisfying BOTH the fix floor and every
  * range npm's own dependencies declare for that package. A fix published next
  * month is therefore picked up with no edit here, and a package that has
- * already reached the floor on its own is left untouched. Re-running changes
- * nothing and exits 0, which the Dockerfile asserts by running it twice.
+ * already reached the floor on its own is left untouched. Re-running on a
+ * hardened tree changes nothing and exits 0; the Dockerfile runs it twice to
+ * show a re-run succeeds, but the exit code is 0 either way, so the floors
+ * are enforced by scripts/check-node-vendor.sh on every built image.
+ *
+ * WHAT IS VERIFIED ABOUT A DOWNLOAD
+ * ---------------------------------
+ * 1. Before anything is unpacked, the sha512 of the downloaded tarball bytes is
+ *    compared with the sha512 entry of the registry's own dist.integrity value
+ *    (Subresource Integrity) for the chosen version. A mismatch, a missing or
+ *    empty integrity value, or one with no sha512 entry aborts the build; the
+ *    older dist.shasum (sha1) is never accepted as a fallback.
+ * 2. After unpacking, the package.json version must equal the chosen version.
+ * This proves the tarball is the one the registry metadata names, so a tarball
+ * altered or swapped after publication (CDN, redirect target, corruption) is
+ * refused. It is NOT a signature check: the integrity value arrives over the
+ * same TLS connection to registry.npmjs.org as the rest of the metadata, so a
+ * compromised registry or forged metadata is not detected here.
  *
  * It is deliberately strict: a target that is no longer vendored, one whose
  * declared range cannot be determined, one where no published version satisfies
- * both floor and range, or a download that fails verification, all abort the
- * build rather than leaving a half-replaced tree or a silently stale copy.
+ * both floor and range, or a download that fails either check above, all abort
+ * the build rather than leaving a half-replaced tree or a silently stale copy.
  *
  * AFTER CHANGING ANYTHING HERE, exercise npm itself - `npm help`, `npm view`
  * and `npm install` - not just `npm --version`. Only `npm view` caught the
@@ -48,6 +65,7 @@
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
 const DRY_RUN = process.env.HARDEN_DRY_RUN === '1';
@@ -127,6 +145,33 @@ function download(url, dest) {
   });
 }
 
+/**
+ * Throw unless the sha512 of `bytes` equals a sha512 entry of the SRI string
+ * `integrity` (e.g. "sha512-<base64>", possibly several space-separated
+ * entries). A missing or empty value, or one with no sha512 entry, throws too:
+ * an unverifiable download is treated exactly like a mismatching one.
+ */
+function verifyIntegrity(bytes, integrity, label) {
+  if (typeof integrity !== 'string' || integrity.trim() === '') {
+    throw new Error(`${label}: registry metadata has no dist.integrity value; ` +
+                    `refusing to unpack an unverifiable tarball`);
+  }
+  const expected = integrity.trim().split(/\s+/)
+    .filter((entry) => entry.startsWith('sha512-'))
+    .map((entry) => Buffer.from(entry.slice('sha512-'.length).split('?')[0], 'base64'));
+  if (expected.length === 0) {
+    throw new Error(`${label}: dist.integrity "${integrity}" has no sha512 entry; ` +
+                    `refusing to unpack an unverifiable tarball`);
+  }
+  const actual = crypto.createHash('sha512').update(bytes).digest();
+  const match = expected.some((want) =>
+    want.length === actual.length && crypto.timingSafeEqual(want, actual));
+  if (!match) {
+    throw new Error(`${label}: tarball integrity mismatch - got sha512-` +
+                    `${actual.toString('base64')}, registry says ${integrity}`);
+  }
+}
+
 /** Collect every range declared for each vendored package, from npm's own tree. */
 function declaredRanges() {
   const ranges = new Map();
@@ -204,7 +249,8 @@ async function main() {
     console.log(`  ${name} ${current} -> ${best}  (ranges: ${[...declared].join(', ')})`);
     if (DRY_RUN) { upgraded++; continue; }
 
-    const tarball = meta.versions[best].dist.tarball;
+    const dist = meta.versions[best].dist || {};
+    const tarball = dist.tarball;
     const dest = path.join(MODULES, name);
     const tmp = `${dest}.harden.tmp`;
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -212,9 +258,12 @@ async function main() {
     // Downloaded with node's own https and unpacked with system tar: these
     // images ship neither wget nor curl, and depending on one would make the
     // script fail on exactly the minimal images it is meant to harden.
+    // The tarball is checked against the registry's dist.integrity (sha512)
+    // before tar ever sees it; a mismatch or a missing value aborts the build.
     const tgz = path.join(tmp, 'pkg.tgz');
     try {
       await download(tarball, tgz);
+      verifyIntegrity(fs.readFileSync(tgz), dist.integrity, `${name}@${best}`);
       execFileSync('tar', ['-xzf', tgz, '-C', tmp, '--strip-components=1'], { stdio: 'pipe' });
       fs.rmSync(tgz, { force: true });
     } catch (e) {

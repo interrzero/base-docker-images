@@ -44,7 +44,9 @@ WORKFLOW = pathlib.Path(
 )
 
 TAG_ONLY = ("github.event_name == 'push'", "github.ref_type == 'tag'")
-SIGNING_PERMISSIONS = ("id-token", "attestations")
+# artifact-metadata: write lets the attestation step create its storage record;
+# like the two signing scopes, no job a pull request can run may hold it.
+SIGNING_PERMISSIONS = ("id-token", "attestations", "artifact-metadata")
 DOWNSTREAM = (
     "create_release",
     "create_multiarch_manifests",
@@ -506,6 +508,9 @@ class PublishWorkflowStructureTest(unittest.TestCase):
         perms = self.job("sign_and_attest")["permissions"]
         self.assertEqual(perms.get("id-token"), "write")
         self.assertEqual(perms.get("attestations"), "write")
+        # Owner 2026-12-28: without it every attestation step logs
+        # "Failed to create storage record ... artifact-metadata:write".
+        self.assertEqual(perms.get("artifact-metadata"), "write")
 
     # --- Settled rulings and PR-side checks that must not silently go away.
     def test_publish_image_permissions_are_exactly_b5(self) -> None:
@@ -559,6 +564,55 @@ class PublishWorkflowStructureTest(unittest.TestCase):
             cwd=REPO, capture_output=True, text=True, check=True,
         ).stdout.split()
         self.assertIn("scripts/read-signing-handoff.sh", out)
+
+    def test_publish_image_reads_only_per_leg_values(self) -> None:
+        # Each publish_image leg builds the image of its own matrix tag. A
+        # read of a single-valued generate-matrix output (tag, image-base-name)
+        # would make every PR leg build or test the FIRST image; only the
+        # list (tags) and the deprecation flag may be read from there.
+        text = self.job("publish_image")["text"]
+        single = re.findall(
+            r"needs\.generate-matrix\.outputs\.(?!(?:tags|is_deprecated)\b)[A-Za-z0-9_-]+",
+            text,
+        )
+        self.assertEqual(single, [], "publish_image reads a single-image output")
+        self.assertRegex(text, r"(?m)^      TAG: \$\{\{ matrix\.tag \}\}$")
+        _, context = find_step(self.job("publish_image")["steps"], "Parse image context")
+        self.assertIsNotNone(context, "publish_image has no Parse image context step")
+        self.assertEqual(context["id"], "context")
+        self.assertRegex(context["text"], r"(?m)^\s+tag: \$\{\{ env\.TAG \}\}$")
+
+    def test_publish_image_is_skipped_on_an_empty_tag_list(self) -> None:
+        # fromJSON of "[]" gives a matrix with no legs, so the job must be
+        # skipped by its if (a PR that changes no image), together with the
+        # deprecation guard.
+        condition = self.job("publish_image")["if"] or ""
+        terms = conjuncts(condition)
+        self.assertIn("needs.generate-matrix.outputs.tags != '[]'", terms)
+        self.assertIn("needs.generate-matrix.outputs.is_deprecated != 'true'", terms)
+        self.assertFalse(has_top_level_or(condition))
+
+    def test_generate_matrix_exposes_the_tags_output(self) -> None:
+        self.assertRegex(
+            self.job("generate-matrix")["text"],
+            r"(?m)^      tags: \$\{\{ steps\.set-tag\.outputs\.tags \}\}$",
+        )
+
+    def test_publish_image_matrix_is_tag_by_platform(self) -> None:
+        # One leg per (tag, platform); include only attaches each platform's
+        # native runner and must not add or drop a platform.
+        text = self.job("publish_image")["text"]
+        self.assertRegex(
+            text,
+            r"(?m)^        tag: \$\{\{ fromJSON\(needs\.generate-matrix\.outputs\.tags\) \}\}$",
+        )
+        self.assertRegex(text, r"(?m)^        platform: \[linux/amd64, linux/arm64\]$")
+        pairs = re.findall(r"(?m)^\s+- platform:\s*(\S+)\s*\n\s+runner:\s*(\S+)\s*$", text)
+        self.assertEqual(
+            pairs,
+            [("linux/amd64", "ubuntu-latest"), ("linux/arm64", "ubuntu-24.04-arm")],
+        )
+        self.assertRegex(text, r"(?m)^    runs-on: \$\{\{ matrix\.runner \}\}$")
 
     def test_sign_and_attest_step_outputs_are_defined_earlier(self) -> None:
         defined, bad = set(), []

@@ -23,6 +23,8 @@ This repository is a work in progress, but the produced images are considered st
 
 [![Node.js 24 Base](https://img.shields.io/github/v/tag/interrzero/base-docker-images?filter=release/nodejs-24-base/*&label=nodejs-24-base&style=for-the-badge&logo=nodedotjs&color=339933)](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnodejs-24-base)
 
+[![Node.js 26 Base](https://img.shields.io/github/v/tag/interrzero/base-docker-images?filter=release/nodejs-26-base/*&label=nodejs-26-base&style=for-the-badge&logo=nodedotjs&color=339933)](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnodejs-26-base)
+
 [![OpenJDK 17 Base](https://img.shields.io/github/v/tag/interrzero/base-docker-images?filter=release/openjdk-17-base/*&label=openjdk-17-base&style=for-the-badge&logo=openjdk&color=ED8B00)](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fopenjdk-17-base)
 
 [![Python 3.13 Base](https://img.shields.io/github/v/tag/interrzero/base-docker-images?filter=release/python-3.13-base/*&label=python-3.13-base&style=for-the-badge&logo=python&color=3776AB)](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fpython-3.13-base)
@@ -38,6 +40,7 @@ This repository is a work in progress, but the produced images are considered st
 * [go-1.25-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fgo-1.25-base-linux-amd64)
 * [nginx-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnginx-base-linux-amd64)
 * [nodejs-24-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnodejs-24-base-linux-amd64)
+* [nodejs-26-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnodejs-26-base-linux-amd64)
 * [openjdk-17-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fopenjdk-17-base-linux-amd64)
 * [python-3.13-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fpython-3.13-base-linux-amd64)
 * [python-3.14-base-linux-amd64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fpython-3.14-base-linux-amd64)
@@ -50,6 +53,7 @@ This repository is a work in progress, but the produced images are considered st
 * [go-1.25-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fgo-1.25-base-linux-arm64)
 * [nginx-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnginx-base-linux-arm64)
 * [nodejs-24-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnodejs-24-base-linux-arm64)
+* [nodejs-26-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fnodejs-26-base-linux-arm64)
 * [openjdk-17-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fopenjdk-17-base-linux-arm64)
 * [python-3.13-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fpython-3.13-base-linux-arm64)
 * [python-3.14-base-linux-arm64](https://github.com/interrzero/base-docker-images/pkgs/container/base-docker-images%2Fpython-3.14-base-linux-arm64)
@@ -147,7 +151,8 @@ removed once scanners agreed.
 ## Current Language Versions
 
 * **Go**: 1.25.x (from chainguard/go:latest)
-* **Node.js**: 24.22.x with npm (from wolfi-base with nodejs/npm packages)
+* **Node.js 24**: 24.x with npm and Yarn (from wolfi-base with the nodejs-24 package; npm is not pinned to a major). Exact versions are recorded in `/tmp/versions.txt` inside the image.
+* **Node.js 26**: 26.x with npm and Yarn (from wolfi-base with the nodejs-26 package; npm is not pinned to a major). Exact versions are recorded in `/tmp/versions.txt` inside the image.
 * **Python**: 3.13.x and 3.14.x (from wolfi-base with python-3.13/python-3.14 packages), bundling **pip**, **Poetry** and **[uv](https://docs.astral.sh/uv/)** - uv is installed from the Wolfi `uv` package and is the fastest path for dependency resolution in downstream builds. Exact versions of all three are recorded in `/tmp/versions.txt` inside each image and published in that image's release notes.
 * **OpenJDK**: 17.x with Maven 3.9.8 (from wolfi-base with openjdk-17 package)
 * **Wolfi Base**: Latest minimal Linux distribution
