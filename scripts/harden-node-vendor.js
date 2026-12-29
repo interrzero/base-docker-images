@@ -198,8 +198,15 @@ function declaredRanges() {
 async function main() {
   if (!fs.existsSync(MODULES)) fail(`no node_modules under ${NPM_ROOT}`);
   const ranges = declaredRanges();
+  // Each entry must be one plain directory name (no separator, no dot entry) before it is
+  // joined to MODULES, so a crafted name can never point outside node_modules.
+  const isPlainName = (d) => !d.startsWith('.') && d === path.basename(d) && !d.includes(path.sep);
   const installed = fs.readdirSync(MODULES).filter(
-    (d) => !d.startsWith('.') && fs.existsSync(path.join(MODULES, d, 'package.json'))
+    (d) =>
+      isPlainName(d) &&
+      // d is a directory entry of MODULES that isPlainName has proven to be one plain name.
+      // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
+      fs.existsSync(path.join(MODULES, path.basename(d), 'package.json'))
   );
   if (installed.length === 0) fail(`no vendored packages found under ${MODULES}`);
 
