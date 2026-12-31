@@ -33,9 +33,9 @@ jobs:
   # arm64 leg. This catches the same mistake on the pull request that introduces
   # it. The PR path in generate-matrix builds only the images the PR changes
   # (every changed Dockerfile or structure test config, every image that
-  # COPYs a changed file, or one stand-in image for a changed shared input),
-  # so it cannot see a gap anywhere else in the fleet; this job checks every
-  # image every time.
+  # COPYs a changed file, or one stand-in image for a changed shared input;
+  # every image when a selection script changes), so it usually cannot see a
+  # gap anywhere else in the fleet; this job checks every image every time.
   validate-structure-test-coverage:
     runs-on: ubuntu-latest
     permissions:
@@ -166,7 +166,7 @@ jobs:
             # changes, every image that COPYs a changed file, the single-image
             # shared-input fallback, retired images, name validation) live in
             # scripts/select-pr-images.sh with tests in
-            # tests/scripts/test_select_pr_images.py.
+            # tests/scripts/test_select_pr_images.py (exception below).
             # All changed paths go in, deletions included: a deleted file that
             # an image still COPYs selects that image, so its build fails on
             # the PR instead of after merge; a deleted Dockerfile selects
@@ -176,7 +176,23 @@ jobs:
             # images still COPYing the old name would not build and their
             # break would merge green. Listing both names selects them, and
             # matches what create-release-tag sees after merge.
-            selected=$(git diff --name-only --no-renames "$PR_BASE_SHA" "$HEAD_SHA" | bash ./scripts/select-pr-images.sh)
+            # A variable, so a failed git diff fails the step (set -e).
+            changed=$(git diff --name-only --no-renames "$PR_BASE_SHA" "$HEAD_SHA")
+            # Exception: a PR that changes a selection script builds every
+            # image without calling either script.
+            if grep -qxF -e scripts/select-pr-images.sh -e scripts/image-build-inputs.sh <<< "$changed"; then
+              # The selector's name rule, fail closed; an empty list fails too.
+              selected=$(find . -maxdepth 1 -name 'Dockerfile.*' ! -name 'deprecated.Dockerfile.*' | sed 's#^\./Dockerfile\.##' | sort)
+              while IFS= read -r image; do
+                if ! [[ "$image" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+                  echo "::error::Refusing image name with unsafe characters: Dockerfile.${image}" >&2
+                  exit 1
+                fi
+              done <<< "$selected"
+              echo "This PR changes the image selection scripts; building every image."
+            else
+              selected=$(bash ./scripts/select-pr-images.sh <<< "$changed")
+            fi
             if [ -n "$selected" ]; then
               # jq builds the JSON, so no file name is spliced into it by hand.
               tags=$(jq -Rnc '[inputs | select(length > 0) | "release/\(.)/v0.0.0-pr"]' <<< "$selected")
@@ -1548,9 +1564,11 @@ jobs:
   # hours while a downstream consumer's REQUIRED scan went red against it.
   # Nothing told anyone. These two jobs make the state of each image's publish
   # visible in the tracker and keep it current without anyone tidying up.
+  # Both watch every tag job, the multi-arch tags included (issue #614 was
+  # closed while create_multiarch_manifests had failed).
   report_publish_failure:
-    needs: [generate-matrix, publish_image, sign_and_attest]
-    if: always() && (needs.publish_image.result == 'failure' || needs.sign_and_attest.result == 'failure') && github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [generate-matrix, publish_image, sign_and_attest, create_release, create_multiarch_manifests]
+    if: always() && (needs.publish_image.result == 'failure' || needs.sign_and_attest.result == 'failure' || needs.create_release.result == 'failure' || needs.create_multiarch_manifests.result == 'failure') && github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1586,8 +1604,8 @@ jobs:
         run: ./scripts/publish-failure-issue.sh open "$IMAGE_BASE_NAME" "$RUN_URL" "$RUN_ID"
 
   close_publish_failure_issue:
-    needs: [generate-matrix, publish_image, sign_and_attest]
-    if: always() && needs.publish_image.result == 'success' && needs.sign_and_attest.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [generate-matrix, publish_image, sign_and_attest, create_release, create_multiarch_manifests]
+    if: always() && needs.publish_image.result == 'success' && needs.sign_and_attest.result == 'success' && needs.create_release.result == 'success' && needs.create_multiarch_manifests.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: read

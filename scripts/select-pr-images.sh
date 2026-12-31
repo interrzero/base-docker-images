@@ -29,6 +29,9 @@
 #      becomes part of a tag, a file name and a cache scope. A name that does
 #      not is reported and the script fails closed.
 #
+# A pull request that changes this file or image-build-inputs.sh builds every
+# image; the publish workflow decides that without calling this script.
+#
 # Usage:   git diff --name-only BASE HEAD | scripts/select-pr-images.sh
 # Run from the repository root (image-build-inputs.sh reads the tree there).
 # Input:   changed repository paths on stdin, one per line.

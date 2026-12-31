@@ -7,7 +7,9 @@ token (id-token) or attestations write. These tests pin that shape:
   - no job that can run on pull_request holds id-token or attestations;
   - sign_and_attest is gated on a push of a tag;
   - the release, manifest and failure-issue jobs wait for sign_and_attest;
-  - report_publish_failure fires when sign_and_attest fails;
+  - report_publish_failure fires when any tag job fails (publish_image,
+    sign_and_attest, create_release, create_multiarch_manifests), and
+    close_publish_failure_issue runs only when all four succeeded;
   - every steps.<id>.outputs.<name> read inside sign_and_attest names a step
     defined earlier in that job;
   - sign_and_attest asserts the cosign pin, then signs, verifies, attests and
@@ -15,7 +17,8 @@ token (id-token) or attestations write. These tests pin that shape:
   - the signing handoff's writer, artifact name, path and reader agree, and
     sign_and_attest needs publish_image and runs the same architectures;
   - settled rulings stay in place (publish_image permissions, 7-day handoff
-    retention, PR-only cosign smoke test, the reader as a shared build input).
+    retention, PR-only cosign smoke test, the reader and the two selection
+    scripts as shared build inputs).
 
 The test job installs nothing and its runner blocks egress except
 github.com, so the workflow is read with a small stdlib-only parser built
@@ -52,6 +55,13 @@ DOWNSTREAM = (
     "create_multiarch_manifests",
     "report_publish_failure",
     "close_publish_failure_issue",
+)
+# Every job a tag run needs to publish an image completely.
+TAG_JOBS = (
+    "publish_image",
+    "sign_and_attest",
+    "create_release",
+    "create_multiarch_manifests",
 )
 STEP_OUTPUT_REF = re.compile(r"steps\.([A-Za-z0-9_-]+)\.outputs\.")
 
@@ -397,6 +407,16 @@ class PublishWorkflowStructureTest(unittest.TestCase):
         condition = " ".join((self.job("report_publish_failure")["if"] or "").split())
         self.assertIn("needs.sign_and_attest.result == 'failure'", condition)
 
+    # Issue #614 was closed while create_multiarch_manifests had failed: any
+    # tag job's failure must open (or keep) the issue.
+    def test_report_publish_failure_fires_on_any_tag_job_failure(self) -> None:
+        job = self.job("report_publish_failure")
+        condition = " ".join((job["if"] or "").split())
+        for name in TAG_JOBS:
+            with self.subTest(job=name):
+                self.assertIn(name, job["needs"])
+                self.assertIn("needs.%s.result == 'failure'" % name, condition)
+
     def test_sign_and_attest_checks_cosign_pin_before_signing(self) -> None:
         # The tag path signs with whatever cosign is on PATH; a step must assert
         # it reports exactly the pinned version (as the PR smoke step does)
@@ -551,10 +571,16 @@ class PublishWorkflowStructureTest(unittest.TestCase):
         self.assertIn(lower, reader["text"])
         self.assertIn(lower, rehearsal["text"])
 
-    def test_close_issue_waits_for_both_jobs_to_succeed(self) -> None:
-        cond = " ".join((self.job("close_publish_failure_issue")["if"] or "").split())
-        self.assertIn("needs.publish_image.result == 'success'", cond)
-        self.assertIn("needs.sign_and_attest.result == 'success'", cond)
+    # Close only when every tag job succeeded; each term a top-level conjunct.
+    def test_close_issue_waits_for_every_tag_job_to_succeed(self) -> None:
+        job = self.job("close_publish_failure_issue")
+        condition = job["if"] or ""
+        terms = conjuncts(condition)
+        self.assertFalse(has_top_level_or(condition))
+        for name in TAG_JOBS:
+            with self.subTest(job=name):
+                self.assertIn(name, job["needs"])
+                self.assertIn("needs.%s.result == 'success'" % name, terms)
 
     def test_handoff_reader_is_a_shared_build_input(self) -> None:
         # A fix-forward to the reader alone must rebuild every image, since the
@@ -564,6 +590,15 @@ class PublishWorkflowStructureTest(unittest.TestCase):
             cwd=REPO, capture_output=True, text=True, check=True,
         ).stdout.split()
         self.assertIn("scripts/read-signing-handoff.sh", out)
+
+    def test_selection_scripts_are_shared_build_inputs(self) -> None:
+        # A merge that changes either selection script re-tags every image.
+        out = subprocess.run(
+            ["bash", str(REPO / "scripts" / "image-build-inputs.sh"), "shared"],
+            cwd=REPO, capture_output=True, text=True, check=True,
+        ).stdout.split()
+        self.assertIn("scripts/select-pr-images.sh", out)
+        self.assertIn("scripts/image-build-inputs.sh", out)
 
     def test_publish_image_reads_only_per_leg_values(self) -> None:
         # Each publish_image leg builds the image of its own matrix tag. A

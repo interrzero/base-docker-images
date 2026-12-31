@@ -10,7 +10,9 @@ behaviour that has regressed before:
   the owners mapping), while a pull request that deletes a Dockerfile must
   not select it (a deleted Dockerfile cannot be built). A PR that changes
   two Dockerfiles emits one tag per image, a failed git diff fails the step
-  (never "nothing to build"), and a push emits exactly the pushed ref.
+  (never "nothing to build"), and a push emits exactly the pushed ref. A PR
+  that changes either selection script builds every buildable image without
+  calling either script.
 - daily-scan-and-rebuild.yml: rebuild tags are annotated, and no rebuild
   cooldown (env knobs or dispatch inputs) has come back.
 - manual-build-trigger.yml: the retired force_all option has not come back.
@@ -39,9 +41,13 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 BUILD_INPUTS_SCRIPT = REPO_ROOT / "scripts" / "image-build-inputs.sh"
-# The PR step pipes the changed paths into this selector (it calls the
+# The PR step feeds the changed paths to this selector (it calls the
 # build-inputs script above), so the fixture repository needs both.
 SELECT_SCRIPT = REPO_ROOT / "scripts" / "select-pr-images.sh"
+# A PR that changes either of these builds every image without the selector.
+SELECTION_SCRIPTS = ("scripts/select-pr-images.sh", "scripts/image-build-inputs.sh")
+# Every buildable image of the fixture repository, as the step's tags output.
+ALL_FIXTURE_TAGS = '["release/alpha/v0.0.0-pr","release/beta/v0.0.0-pr"]'
 SUBPROCESS_TIMEOUT = 60
 PR_REF = "refs/pull/1/merge"
 
@@ -292,6 +298,32 @@ class PublishWorkflowPullRequestDiffTest(unittest.TestCase):
         self.assertEqual(rc, 0, f"step failed\n{log}")
         return outputs, log
 
+    def run_pr_edits(
+        self, label: str, edits: dict[str, str]
+    ) -> tuple[int, dict[str, str], str]:
+        """Write each path's new content in a HEAD commit, run the step on it."""
+        repo, base = self.make_repo(label)
+        for path, content in edits.items():
+            target = repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", f"edit {label}")
+        head = self.git(repo, "rev-parse", "HEAD")
+        return self.run_step(repo, base, head)
+
+    # A PR that replaces a selection script with one that fails still builds
+    # every image: the step does not call either script for such a PR.
+    def test_pr_breaking_a_selection_script_still_builds_every_image(self):
+        for script in SELECTION_SCRIPTS:
+            with self.subTest(script=script):
+                rc, outputs, log = self.run_pr_edits(
+                    "break-" + pathlib.Path(script).stem,
+                    {script: "#!/usr/bin/env bash\nexit 3\n"},
+                )
+                self.assertEqual(rc, 0, f"step failed\n{log}")
+                self.assertEqual(outputs.get("tags"), ALL_FIXTURE_TAGS, log)
+
     def test_push_emits_exactly_the_pushed_ref(self):
         # The tag path: a push of a release tag builds exactly that tag, as a
         # one-entry tags list (one publish_image leg per platform).
@@ -365,14 +397,18 @@ class PublishWorkflowPullRequestDiffTest(unittest.TestCase):
 
         # Secondary text check: the selection is scripts/select-pr-images.sh
         # fed with EVERY changed path - deletions included (no --diff-filter)
-        # and old names of renames (--no-renames). The selector itself skips a
-        # Dockerfile that no longer exists (test_select_pr_images.py,
-        # test_deleted_dockerfile_selects_nothing); cases A-D above prove it.
+        # and old names of renames (--no-renames), read once into "changed".
+        # The selector itself skips a Dockerfile that no longer exists
+        # (test_select_pr_images.py, test_deleted_dockerfile_selects_nothing);
+        # cases A-D above prove it.
         branch = code_lines("\n".join(pull_request_branch(self.script)))
+        diffs = [line for line in branch if line.startswith("changed=$(git diff")]
+        self.assertEqual(len(diffs), 1, "the PR branch must read the diff once")
+        self.assertIn("git diff --name-only --no-renames", diffs[0])
+        self.assertNotIn("--diff-filter", diffs[0])
         picked = [line for line in branch if "select-pr-images.sh" in line]
         self.assertTrue(picked, "no select-pr-images.sh call in the PR branch")
-        self.assertIn("git diff --name-only --no-renames", picked[0])
-        self.assertNotIn("--diff-filter", picked[0])
+        self.assertIn('<<< "$changed"', picked[-1])
 
 
 class DailyScanWorkflowTest(unittest.TestCase):

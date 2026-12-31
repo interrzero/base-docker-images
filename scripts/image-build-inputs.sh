@@ -28,9 +28,13 @@ trivy.yaml
 .trivyignore.yaml
 .github/workflows/publish-base-images.yml
 scripts/read-signing-handoff.sh
+scripts/select-pr-images.sh
+scripts/image-build-inputs.sh
 SHARED
   # read-signing-handoff.sh decides whether any image may be signed and its
   # consumer tags moved, so a fix-forward to it alone must rebuild the fleet.
+  # select-pr-images.sh and this file decide what every PR builds and what a
+  # merge re-tags, so a change to either re-tags every image.
   # Gate scripts run against every built image before it is pushed, so a change
   # to one of them changes whether an image is publishable.
   find scripts -maxdepth 1 -name 'check-*.sh' 2>/dev/null | sort
