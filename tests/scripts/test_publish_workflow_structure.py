@@ -614,6 +614,34 @@ class PublishWorkflowStructureTest(unittest.TestCase):
         )
         self.assertRegex(text, r"(?m)^    runs-on: \$\{\{ matrix\.runner \}\}$")
 
+    # create_multiarch_manifests builds the universal tags from the images
+    # this run signed. Each sign_and_attest leg fills only its own
+    # architecture's outputs (a matrix job's outputs are combined across legs
+    # and an empty output is not set), straight from the validated handoff.
+    def test_sign_and_attest_exposes_each_legs_signed_image_per_arch(self) -> None:
+        text = self.job("sign_and_attest")["text"]
+        for arch in ("amd64", "arm64"):
+            for name, output in (("signed-digest", "digest"), ("image-exists", "image_exists")):
+                with self.subTest(arch=arch, name=name):
+                    self.assertRegex(
+                        text,
+                        r"(?m)^      %s-%s: \$\{\{ matrix\.platform == 'linux/%s' && "
+                        r"steps\.handoff\.outputs\.%s \|\| '' \}\}$" % (name, arch, arch, output),
+                    )
+
+    def test_manifest_steps_read_this_runs_signed_images(self) -> None:
+        text = self.job("create_multiarch_manifests")["text"]
+        self.assertIn("sign_and_attest", self.job("create_multiarch_manifests")["needs"])
+        for arch in ("amd64", "arm64"):
+            for env, output in (("SIGNED_DIGEST", "signed-digest"), ("IMAGE_EXISTS", "image-exists")):
+                line = re.compile(
+                    r"(?m)^          CTX_%s_%s: \$\{\{ needs\.sign_and_attest\.outputs\.%s-%s \}\}$"
+                    % (env, arch.upper(), output, arch)
+                )
+                with self.subTest(arch=arch, env=env):
+                    # Once in "Create multi-arch manifests", once in "Verify".
+                    self.assertEqual(len(line.findall(text)), 2, text)
+
     def test_sign_and_attest_step_outputs_are_defined_earlier(self) -> None:
         defined, bad = set(), []
         for step in self.job("sign_and_attest")["steps"]:
