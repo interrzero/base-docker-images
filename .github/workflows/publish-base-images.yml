@@ -929,6 +929,19 @@ jobs:
       # scope every leg logged "Failed to create storage record ... check that
       # the artifact-metadata:write permission has been included".
       artifact-metadata: write
+    # The image each leg signed (its validated handoff), for
+    # create_multiarch_manifests, which builds the universal tags from exactly
+    # these images instead of whatever the per-arch tags point at by then.
+    # A matrix job's outputs are combined across its legs, and an output that
+    # evaluates to an empty string is not set, so each leg fills only the
+    # names of its own architecture and never overwrites the other leg's.
+    # image-exists is "true" when the leg pushed and signed nothing because
+    # that version was already published (its digest is then empty).
+    outputs:
+      signed-digest-amd64: ${{ matrix.platform == 'linux/amd64' && steps.handoff.outputs.digest || '' }}
+      signed-digest-arm64: ${{ matrix.platform == 'linux/arm64' && steps.handoff.outputs.digest || '' }}
+      image-exists-amd64: ${{ matrix.platform == 'linux/amd64' && steps.handoff.outputs.image_exists || '' }}
+      image-exists-arm64: ${{ matrix.platform == 'linux/arm64' && steps.handoff.outputs.image_exists || '' }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
@@ -1313,97 +1326,145 @@ jobs:
           CTX_MAJOR_TAG: ${{ needs.publish_image.outputs.major-tag }}
           CTX_MINOR_TAG: ${{ needs.publish_image.outputs.minor-tag }}
           CTX_REGISTRY: ${{ env.REGISTRY }}
+          CTX_SIGNED_DIGEST_AMD64: ${{ needs.sign_and_attest.outputs.signed-digest-amd64 }}
+          CTX_SIGNED_DIGEST_ARM64: ${{ needs.sign_and_attest.outputs.signed-digest-arm64 }}
+          CTX_IMAGE_EXISTS_AMD64: ${{ needs.sign_and_attest.outputs.image-exists-amd64 }}
+          CTX_IMAGE_EXISTS_ARM64: ${{ needs.sign_and_attest.outputs.image-exists-arm64 }}
         run: |
+          set -euo pipefail
           image_base_name="$CTX_IMAGE_BASE_NAME"
           version="$CTX_VERSION"
           registry="${CTX_REGISTRY}/${CTX_REPOSITORY}"
 
           echo "Creating multi-arch manifests for $image_base_name"
 
-          # Base images for manifest creation
           amd64_image="$registry/$image_base_name-linux-amd64"
           arm64_image="$registry/$image_base_name-linux-arm64"
           universal_image="$registry/$image_base_name"
 
-          echo "Checking if source images exist:"
-          echo "AMD64: $amd64_image:$version"
-          docker manifest inspect "$amd64_image:$version" >/dev/null && echo "[OK] AMD64 image exists" || echo "[FAIL] AMD64 image missing"
-          echo "ARM64: $arm64_image:$version"
-          docker manifest inspect "$arm64_image:$version" >/dev/null && echo "[OK] ARM64 image exists" || echo "[FAIL] ARM64 image missing"
+          # The digest of the one linux/<arch> image manifest in a per-arch
+          # tag. Each per-arch tag is an index of that image manifest plus an
+          # unknown/unknown attestation manifest. Anything but exactly one
+          # match fails the step, before any universal tag is written. The
+          # format check is the guard: errexit is off inside the $(...) that
+          # calls this, so a failed inspect surfaces here as an empty digest.
+          platform_digest() {
+            local ref="$1" arch="$2" digest
+            digest="$(docker manifest inspect "$ref" \
+              | jq -r --arg a "$arch" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest')"
+            if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::${ref} has no single linux/${arch} image manifest (found: '${digest//$'\n'/ }')" >&2
+              return 1
+            fi
+            printf '%s\n' "$digest"
+          }
 
-          echo "AMD64: $amd64_image:latest"
-          docker manifest inspect "$amd64_image:latest" >/dev/null && echo "[OK] AMD64 latest exists" || echo "[FAIL] AMD64 latest missing"
-          echo "ARM64: $arm64_image:latest"
-          docker manifest inspect "$arm64_image:latest" >/dev/null && echo "[OK] ARM64 latest exists" || echo "[FAIL] ARM64 latest missing"
+          # This run's image for one architecture, from what its sign_and_attest
+          # leg signed (that job's outputs):
+          #   image-exists false: the leg pushed and signed an image. Its digest
+          #     is the per-arch index; the image manifest inside it is read BY
+          #     DIGEST, so no other run can change what this resolves to.
+          #   image-exists true: the leg pushed nothing because that version
+          #     was already published (for example "Re-run all jobs" of a
+          #     non-rebuild tag). Prints nothing, and that architecture's
+          #     universal tags come from its per-arch tags by name, as before.
+          #   anything else, or a missing or malformed digest: an error, never
+          #     a silent fall back to reading by name.
+          signed_image() {
+            local image="$1" arch="$2" exists="$3" index="$4"
+            case "$exists" in
+              false)
+                if ! [[ "$index" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                  echo "::error::linux/${arch}: sign_and_attest gave no valid signed digest (got '${index}')" >&2
+                  return 1
+                fi
+                platform_digest "$image@$index" "$arch" ;;
+              true) ;;
+              *)
+                echo "::error::linux/${arch}: image-exists from sign_and_attest is '${exists}', expected true or false" >&2
+                return 1 ;;
+            esac
+          }
 
-          # Get digests for specific platforms
-          echo "Getting platform-specific digests..."
-          amd64_digest=$(docker manifest inspect "$amd64_image:$version" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest')
-          arm64_digest=$(docker manifest inspect "$arm64_image:$version" | jq -r '.manifests[] | select(.platform.architecture=="arm64") | .digest')
+          # A per-arch tag that this run published must still point at this
+          # run's image. If it does not, a newer publish of the same image (a
+          # tag run on another ref) has moved it since; that run writes the
+          # universal tags, and writing this run's now would move them back
+          # to the older build. Checked for every tag before the first write.
+          # A newer run can still land between this check and a write (the
+          # retry pauses widen that window): this narrows the race, it does
+          # not close it.
+          owned() {
+            local ref="$1" arch="$2" current="$3" signed="$4"
+            if [ -n "$signed" ] && [ "$current" != "$signed" ]; then
+              echo "::error::${ref} (linux/${arch}) now points at ${current}, not this run's signed image ${signed}: a newer publish owns it, so no universal tag is written" >&2
+              return 1
+            fi
+          }
 
-          amd64_latest_digest=$(docker manifest inspect "$amd64_image:latest" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest')
-          arm64_latest_digest=$(docker manifest inspect "$arm64_image:latest" | jq -r '.manifests[] | select(.platform.architecture=="arm64") | .digest')
+          # Write one universal tag from the two per-arch image manifests.
+          # imagetools create copies a blob when the registry refuses to mount
+          # it; `docker manifest push`, used before, can only mount. On
+          # 2026-12-31 the universal nodejs-24-base and nodejs-26-base :latest
+          # stayed on a build with a fixable CVE while the per-arch images
+          # were already clean: GHCR intermittently refused mounts (202
+          # instead of 201, "error mounting ..."; the same blob mounted in one
+          # run and was refused in the next) and once rejected a manifest put
+          # with "manifest blob unknown". The copy covers the first; the
+          # bounded retry is what covers the second.
+          push_universal() {
+            local tag="$1" amd64_digest="$2" arm64_digest="$3" attempt
+            echo "Creating manifest for $universal_image:$tag"
+            for attempt in 1 2 3; do
+              if docker buildx imagetools create -t "$universal_image:$tag" \
+                "$amd64_image@$amd64_digest" "$arm64_image@$arm64_digest"; then
+                echo "pushed $universal_image:$tag on attempt ${attempt}"
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "writing $universal_image:$tag failed (attempt ${attempt}), retrying in $((attempt * 10))s" >&2
+                sleep "$((attempt * 10))"
+              fi
+            done
+            echo "::error::could not write $universal_image:$tag after 3 attempts" >&2
+            return 1
+          }
 
-          echo "AMD64 version digest: $amd64_digest"
-          echo "ARM64 version digest: $arm64_digest"
-          echo "AMD64 latest digest: $amd64_latest_digest"
-          echo "ARM64 latest digest: $arm64_latest_digest"
+          # Plain assignments, so errexit sees a failed signed_image or
+          # platform_digest.
+          amd64_signed="$(signed_image "$amd64_image" amd64 "$CTX_IMAGE_EXISTS_AMD64" "$CTX_SIGNED_DIGEST_AMD64")"
+          arm64_signed="$(signed_image "$arm64_image" arm64 "$CTX_IMAGE_EXISTS_ARM64" "$CTX_SIGNED_DIGEST_ARM64")"
+          echo "this run's images: amd64 ${amd64_signed:-none, read by name}, arm64 ${arm64_signed:-none, read by name}"
 
-          # Create unified manifest for semver version using digests
-          echo "Creating manifest for $universal_image:$version"
-          docker manifest create "$universal_image:$version" \
-            "$amd64_image@$amd64_digest" \
-            "$arm64_image@$arm64_digest" || \
-          docker manifest create --amend "$universal_image:$version" \
-            "$amd64_image@$amd64_digest" \
-            "$arm64_image@$arm64_digest"
-          docker manifest push "$universal_image:$version"
-
-          # Create unified manifest for latest using digests
-          echo "Creating manifest for $universal_image:latest"
-          docker manifest create "$universal_image:latest" \
-            "$amd64_image@$amd64_latest_digest" \
-            "$arm64_image@$arm64_latest_digest" || \
-          docker manifest create --amend "$universal_image:latest" \
-            "$amd64_image@$amd64_latest_digest" \
-            "$arm64_image@$arm64_latest_digest"
-          docker manifest push "$universal_image:latest"
-
-          # Create version-specific manifests if available
+          # Each universal tag is built from this run's images, checked against
+          # the per-arch tags of the same name.
+          tags=("$version" latest)
           if [[ "$CTX_HAS_VERSION_TAGS" == "true" ]]; then
-            major_tag="$CTX_MAJOR_TAG"
-            minor_tag="$CTX_MINOR_TAG"
-
-            if [[ -n "$major_tag" ]]; then
-              echo "Creating manifest for $universal_image:$major_tag"
-              # Get digests for major tag
-              major_amd64_digest=$(docker manifest inspect "$amd64_image:$major_tag" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest')
-              major_arm64_digest=$(docker manifest inspect "$arm64_image:$major_tag" | jq -r '.manifests[] | select(.platform.architecture=="arm64") | .digest')
-
-              docker manifest create "$universal_image:$major_tag" \
-                "$amd64_image@$major_amd64_digest" \
-                "$arm64_image@$major_arm64_digest" || \
-              docker manifest create --amend "$universal_image:$major_tag" \
-                "$amd64_image@$major_amd64_digest" \
-                "$arm64_image@$major_arm64_digest"
-              docker manifest push "$universal_image:$major_tag"
-            fi
-
-            if [[ -n "$minor_tag" ]]; then
-              echo "Creating manifest for $universal_image:$minor_tag"
-              # Get digests for minor tag
-              minor_amd64_digest=$(docker manifest inspect "$amd64_image:$minor_tag" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest')
-              minor_arm64_digest=$(docker manifest inspect "$arm64_image:$minor_tag" | jq -r '.manifests[] | select(.platform.architecture=="arm64") | .digest')
-
-              docker manifest create "$universal_image:$minor_tag" \
-                "$amd64_image@$minor_amd64_digest" \
-                "$arm64_image@$minor_arm64_digest" || \
-              docker manifest create --amend "$universal_image:$minor_tag" \
-                "$amd64_image@$minor_amd64_digest" \
-                "$arm64_image@$minor_arm64_digest"
-              docker manifest push "$universal_image:$minor_tag"
-            fi
+            [[ -z "$CTX_MAJOR_TAG" ]] || tags+=("$CTX_MAJOR_TAG")
+            [[ -z "$CTX_MINOR_TAG" ]] || tags+=("$CTX_MINOR_TAG")
           fi
+
+          # Resolve and check every tag first, so a missing, ambiguous or
+          # superseded per-arch image fails the step before any universal tag
+          # moves.
+          amd64_digests=()
+          arm64_digests=()
+          for tag in "${tags[@]}"; do
+            amd64_digest="$(platform_digest "$amd64_image:$tag" amd64)"
+            arm64_digest="$(platform_digest "$arm64_image:$tag" arm64)"
+            owned "$amd64_image:$tag" amd64 "$amd64_digest" "$amd64_signed"
+            owned "$arm64_image:$tag" arm64 "$arm64_digest" "$arm64_signed"
+            # This run's image where it published one, else the tag by name.
+            amd64_digest="${amd64_signed:-$amd64_digest}"
+            arm64_digest="${arm64_signed:-$arm64_digest}"
+            echo "$tag: amd64 $amd64_digest, arm64 $arm64_digest"
+            amd64_digests+=("$amd64_digest")
+            arm64_digests+=("$arm64_digest")
+          done
+
+          for i in "${!tags[@]}"; do
+            push_universal "${tags[$i]}" "${amd64_digests[$i]}" "${arm64_digests[$i]}"
+          done
 
           echo "[OK] Multi-arch manifests created successfully"
 
@@ -1416,7 +1477,12 @@ jobs:
           CTX_MAJOR_TAG: ${{ needs.publish_image.outputs.major-tag }}
           CTX_MINOR_TAG: ${{ needs.publish_image.outputs.minor-tag }}
           CTX_REGISTRY: ${{ env.REGISTRY }}
+          CTX_SIGNED_DIGEST_AMD64: ${{ needs.sign_and_attest.outputs.signed-digest-amd64 }}
+          CTX_SIGNED_DIGEST_ARM64: ${{ needs.sign_and_attest.outputs.signed-digest-arm64 }}
+          CTX_IMAGE_EXISTS_AMD64: ${{ needs.sign_and_attest.outputs.image-exists-amd64 }}
+          CTX_IMAGE_EXISTS_ARM64: ${{ needs.sign_and_attest.outputs.image-exists-arm64 }}
         run: |
+          set -euo pipefail
           image_base_name="$CTX_IMAGE_BASE_NAME"
           version="$CTX_VERSION"
           registry="${CTX_REGISTRY}/${CTX_REPOSITORY}"
@@ -1424,24 +1490,57 @@ jobs:
 
           echo "Verifying multi-arch manifests:"
 
-          # Verify semver and latest tags
-          for tag in "$version" "latest"; do
-            echo "Checking $universal_image:$tag"
-            docker manifest inspect "$universal_image:$tag" | jq '.manifests[].platform'
-          done
+          # The digest(s) an index lists for linux/<arch>, one per line.
+          arch_digests() {
+            docker manifest inspect "$1" \
+              | jq -r --arg a "$2" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest'
+          }
 
-          # Verify version tags if they exist
+          # What universal :<tag> must list for linux/<arch>: the image this
+          # run's sign_and_attest leg signed, read by digest; or, for a leg
+          # that published nothing (image-exists true), the per-arch tag of the
+          # same name. Any other image-exists value expects nothing and fails.
+          want_for() {
+            local arch="$1" tag="$2" image exists index
+            image="$registry/$image_base_name-linux-$arch"
+            if [ "$arch" = amd64 ]; then
+              exists="$CTX_IMAGE_EXISTS_AMD64"
+              index="$CTX_SIGNED_DIGEST_AMD64"
+            else
+              exists="$CTX_IMAGE_EXISTS_ARM64"
+              index="$CTX_SIGNED_DIGEST_ARM64"
+            fi
+            case "$exists" in
+              false) arch_digests "$image@$index" "$arch" ;;
+              true) arch_digests "$image:$tag" "$arch" ;;
+              *) return 1 ;;
+            esac
+          }
+
+          tags=("$version" latest)
           if [[ "$CTX_HAS_VERSION_TAGS" == "true" ]]; then
-            major_tag="$CTX_MAJOR_TAG"
-            minor_tag="$CTX_MINOR_TAG"
+            [[ -z "$CTX_MAJOR_TAG" ]] || tags+=("$CTX_MAJOR_TAG")
+            [[ -z "$CTX_MINOR_TAG" ]] || tags+=("$CTX_MINOR_TAG")
+          fi
 
-            for tag in "$major_tag" "$minor_tag"; do
-              if [[ -n "$tag" ]]; then
-                echo "Checking $universal_image:$tag"
-                docker manifest inspect "$universal_image:$tag" | jq '.manifests[].platform'
+          # Every universal tag must list, for each architecture, exactly the
+          # image it was meant to be built from: proof that the write above
+          # landed, not just that it exited 0. A failed inspect reads as an
+          # empty digest and fails the check.
+          failed=0
+          for tag in "${tags[@]}"; do
+            for arch in amd64 arm64; do
+              want="$(want_for "$arch" "$tag")" || want=""
+              got="$(arch_digests "$universal_image:$tag" "$arch")" || got=""
+              if [[ "$want" =~ ^sha256:[0-9a-f]{64}$ ]] && [ "$got" = "$want" ]; then
+                echo "[OK] $universal_image:$tag linux/$arch $got"
+              else
+                echo "::error::$universal_image:$tag linux/$arch lists '${got//$'\n'/ }', expected '${want//$'\n'/ }'" >&2
+                failed=1
               fi
             done
-          fi
+          done
+          [ "$failed" -eq 0 ]
 
   # A failed publish used to be visible only as a red run in the Actions tab.
   # When the python bases were rejected by this gate on 2026-10-02 the
