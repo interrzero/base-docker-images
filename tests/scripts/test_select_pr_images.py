@@ -264,16 +264,16 @@ class SelectPrImagesTest(unittest.TestCase):
 
 
 class SelectionDiffInWorkflowTest(unittest.TestCase):
-    # Pins the flag on the real workflow: every git diff that feeds
-    # select-pr-images.sh must turn rename detection off (see the rename test
-    # above for why). Fails if no such line exists, so it cannot pass vacuously.
+    # Pins the flag on the real workflow: the git diff the PR selection reads
+    # must turn rename detection off (see the rename test above for why).
+    # Fails if no such line exists, so it cannot pass vacuously.
     def test_workflow_selection_diff_disables_rename_detection(self) -> None:
         lines = [
             line.strip()
             for line in WORKFLOW.read_text().splitlines()
-            if "select-pr-images.sh" in line and "git diff" in line
+            if "git diff --name-only" in line and not line.strip().startswith("#")
         ]
-        self.assertTrue(lines, "no git diff feeding select-pr-images.sh found in " + str(WORKFLOW))
+        self.assertTrue(lines, "no git diff --name-only found in " + str(WORKFLOW))
         for line in lines:
             self.assertIn("--no-renames", line, line)
 
